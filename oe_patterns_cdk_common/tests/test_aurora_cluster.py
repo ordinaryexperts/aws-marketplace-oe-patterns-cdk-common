@@ -20,6 +20,14 @@ def test_aurora_postgresql():
   # import json; print(json.dumps(template.to_json(), indent=4, sort_keys=True))
 
   template.resource_count_is("AWS::RDS::DBCluster", 1)
+  template.has_resource_properties(
+    "AWS::RDS::DBCluster",
+    {
+      "Engine": "aurora-postgresql",
+      "EngineVersion": "15.19",
+      "DBClusterParameterGroupName": "default.aurora-postgresql15"
+    }
+  )
 
 def test_aurora_mysql():
   stack = Stack()
@@ -35,7 +43,10 @@ def test_aurora_mysql():
   template.has_resource_properties(
     "AWS::RDS::DBCluster",
     {
-      "DatabaseName": assertions.Match.absent()
+      "DatabaseName": assertions.Match.absent(),
+      "Engine": "aurora-mysql",
+      "EngineVersion": "8.0.mysql_aurora.3.10.6",
+      "DBClusterParameterGroupName": "default.aurora-mysql8.0"
     }
   )
 
