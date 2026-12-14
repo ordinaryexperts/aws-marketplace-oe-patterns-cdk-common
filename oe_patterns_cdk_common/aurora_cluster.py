@@ -261,7 +261,7 @@ class AuroraMysql(AuroraCluster):
             **props):
 
         self.engine = "aurora-mysql"
-        self.engine_version = "8.0.mysql_aurora.3.04.2"
+        self.engine_version = "8.0.mysql_aurora.3.10.6"
         self.parameter_group_name = "default.aurora-mysql8.0"
         self.port = 3306
 
@@ -286,7 +286,7 @@ class AuroraPostgresql(AuroraCluster):
             **props):
 
         self.engine = "aurora-postgresql"
-        self.engine_version = "15.13"
+        self.engine_version = "15.19"
         self.parameter_group_name = "default.aurora-postgresql15"
         self.port = 5432
 
