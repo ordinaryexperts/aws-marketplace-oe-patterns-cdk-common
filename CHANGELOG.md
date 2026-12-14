@@ -1,5 +1,9 @@
 # Unreleased
 
+* Bump `AuroraMysql` engine from `8.0.mysql_aurora.3.04.2` to `8.0.mysql_aurora.3.10.6` (current LTS). Aurora MySQL 3.04 is past end of standard support, so AWS force-upgrades clusters still running it.
+* Bump `AuroraPostgresql` engine from `15.13` to `15.19` (latest 15.x). Aurora PostgreSQL 15.13 reaches end of standard support on 2026-12-31.
+* Both are minor-version bumps within the same major and the same default parameter groups. When only `EngineVersion` changes, CloudFormation updates the cluster in place without replacing it. The engine upgrade itself takes the database offline for a few minutes, so pattern CHANGELOGs should tell customers to run the stack update in a maintenance window. Both are at or above the versions AWS auto-upgrades to (MySQL default 3.10.3, PostgreSQL 15.17), so clusters AWS has already auto-upgraded don't hit a downgrade error on stack update. Every instance class in the default allowed list can be ordered on both versions (checked with `DescribeOrderableDBInstanceOptions` on 2026-12-13).
+
 # 4.6.0
 
 * Add `imds_hop_limit` option to `Asg` (default 1, unchanged). Set to 2 when containers on the instance must reach the instance role through IMDSv2.
