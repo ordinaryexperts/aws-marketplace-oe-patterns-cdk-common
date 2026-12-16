@@ -1,5 +1,7 @@
 # Unreleased
 
+# 4.8.0
+
 * Add `describe_policy()` and `wait_for_endpoint_user_data()` to `ElasticacheRedis`/`ElasticacheMemcached`, which let ASG user data look the cache endpoint up at boot, because `Fn::GetAtt` on `RedisEndpoint.*` can resolve to empty strings when the launch template is created before the cluster has an endpoint. Add `timeout_seconds` (default 300) to your ASG's `create_and_update_timeout_minutes` (Pixelfed uses 25), and see the README for migration.
 * `Asg` now raises `ValueError` when two of its instance role's inline policies share a `policy_name` (IAM would keep only one), for example a hand-written `AllowDescribeRedisCluster` next to `describe_policy()`. No current pattern passes duplicates.
 
