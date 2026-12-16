@@ -22,6 +22,7 @@ from aws_cdk import (
     CustomResource,
     Duration,
     Fn,
+    Stack,
     Tags,
     Token
 )
@@ -341,6 +342,7 @@ class Asg(Construct):
 
         if additional_iam_role_policies:
             policies.extend(additional_iam_role_policies)
+        self._check_unique_policy_names(policies)
 
         self.iam_instance_role = aws_iam.CfnRole(
             self,
@@ -746,6 +748,36 @@ class Asg(Construct):
                 value=self.data_volume_backup_vault_arn()
             )
             self.data_volume_backup_vault_arn_output.override_logical_id(f"{id}DataVolumeBackupVaultArnOutput")
+
+    def _check_unique_policy_names(self, policies):
+        """Raise ValueError if two of the role's inline policies share a
+        PolicyName. IAM keeps only one inline policy per name, so the duplicate
+        would silently replace the other (e.g. a hand-written
+        AllowDescribeRedisCluster next to ElasticacheRedis.describe_policy()).
+        Policies may be CfnRole.PolicyProperty, raw dicts, or Fn::If between
+        those and AWS::NoValue; names that are tokens are skipped."""
+        def names(resolved):
+            if not isinstance(resolved, dict):
+                return set()
+            if "Fn::If" in resolved:
+                _, if_true, if_false = resolved["Fn::If"]
+                return names(if_true) | names(if_false)
+            name = resolved.get("PolicyName", resolved.get("policyName"))
+            return {name} if isinstance(name, str) else set()
+
+        seen = set()
+        duplicates = set()
+        stack = Stack.of(self)
+        for policy in policies:
+            for name in names(stack.resolve(policy)):
+                if name in seen:
+                    duplicates.add(name)
+                seen.add(name)
+        if duplicates:
+            raise ValueError(
+                f"Asg instance role has more than one policy named {', '.join(sorted(duplicates))}; "
+                "remove the duplicate from additional_iam_role_policies"
+            )
 
     def data_volume_backup_vault_arn(self):
         if self._use_data_volume:
