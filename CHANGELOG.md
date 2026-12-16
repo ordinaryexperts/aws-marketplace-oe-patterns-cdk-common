@@ -1,5 +1,10 @@
 # Unreleased
 
+# 4.8.0
+
+* Add `describe_policy()` and `wait_for_endpoint_user_data()` to `ElasticacheRedis`/`ElasticacheMemcached`, which let ASG user data look the cache endpoint up at boot, because `Fn::GetAtt` on `RedisEndpoint.*` can resolve to empty strings when the launch template is created before the cluster has an endpoint. Add `timeout_seconds` (default 300) to your ASG's `create_and_update_timeout_minutes` (Pixelfed uses 25), and see the README for migration.
+* `Asg` now raises `ValueError` when two of its instance role's inline policies share a `policy_name` (IAM would keep only one), for example a hand-written `AllowDescribeRedisCluster` next to `describe_policy()`. No current pattern passes duplicates.
+
 # 4.7.0
 
 * Bump `AuroraMysql` engine from `8.0.mysql_aurora.3.04.2` to `8.0.mysql_aurora.3.10.6` (current LTS). Aurora MySQL 3.04 is past end of standard support, so AWS force-upgrades clusters still running it.

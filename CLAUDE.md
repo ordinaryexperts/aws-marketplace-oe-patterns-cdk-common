@@ -53,7 +53,7 @@ The library provides CDK constructs that follow a consistent pattern:
    - Backup plan integration
    - CloudWatch alarms
    - User data customization
-   - Instance profile with configurable IAM policies
+   - Instance profile with configurable IAM policies (raises `ValueError` on duplicate inline policy names)
    - IMDSv2 hop limit (`imds_hop_limit`) for container workloads that reach the instance role
 
 3. **AppDeployPipeline (`app_deploy_pipeline.py`)**: CodePipeline-based deployment pipeline with:
@@ -67,7 +67,7 @@ The library provides CDK constructs that follow a consistent pattern:
 
 5. **Database Constructs**:
    - `aurora_cluster.py`: RDS Aurora clusters with multi-AZ support
-   - `elasticache_cluster.py`: Redis/Memcached clusters
+   - `elasticache_cluster.py`: Redis/Memcached clusters. Use `describe_policy()` and `wait_for_endpoint_user_data()` to get the endpoint at boot; `Fn::GetAtt` on the endpoint can resolve to an empty string in ASG user data
    - `db_secret.py`: Secrets Manager for database credentials
 
 6. **Storage**:

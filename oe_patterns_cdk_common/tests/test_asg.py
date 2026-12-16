@@ -1,8 +1,13 @@
 import json
 
+import pytest
+
 from aws_cdk import (
   assertions,
+  Aws,
   aws_iam,
+  CfnCondition,
+  Fn,
   Stack
 )
 
@@ -281,3 +286,95 @@ def test_imds_hop_limit_explicit():
   metadata_options = launch_template['TestAsgLaunchTemplate']['Properties']['LaunchTemplateData']['MetadataOptions']
 
   assert metadata_options == {'HttpTokens': 'required', 'HttpPutResponseHopLimit': 2}
+
+
+def _named_policy(name):
+  return aws_iam.CfnRole.PolicyProperty(
+    policy_document=aws_iam.PolicyDocument(
+      statements=[
+        aws_iam.PolicyStatement(
+          effect=aws_iam.Effect.ALLOW,
+          actions=["s3:ListBucket"],
+          resources=["*"]
+        )
+      ]
+    ),
+    policy_name=name
+  )
+
+def test_duplicate_additional_policy_names_raise():
+  stack = Stack()
+  vpc = Vpc(stack, 'TestVpc')
+  with pytest.raises(ValueError, match="AllowDescribeRedisCluster"):
+    Asg(
+      stack,
+      'TestAsg',
+      ami_id="test",
+      additional_iam_role_policies=[
+        _named_policy("AllowDescribeRedisCluster"),
+        _named_policy("AllowDescribeRedisCluster")
+      ],
+      vpc=vpc
+    )
+
+def test_additional_policy_name_colliding_with_builtin_raises():
+  stack = Stack()
+  vpc = Vpc(stack, 'TestVpc')
+  with pytest.raises(ValueError, match="AllowUpdateInstanceSecret"):
+    Asg(
+      stack,
+      'TestAsg',
+      allow_update_secret=True,
+      ami_id="test",
+      additional_iam_role_policies=[_named_policy("AllowUpdateInstanceSecret")],
+      vpc=vpc
+    )
+
+def _conditional_policy(stack, condition_id, name):
+  # The form Open WebUI passes: Fn::If between a raw policy dict and NoValue.
+  condition = CfnCondition(stack, condition_id, expression=Fn.condition_equals("a", "a"))
+  return Fn.condition_if(
+    condition.logical_id,
+    {
+      "PolicyDocument": aws_iam.PolicyDocument(statements=[
+        aws_iam.PolicyStatement(
+          effect=aws_iam.Effect.ALLOW,
+          actions=["ssm:GetParameter"],
+          resources=["*"])]),
+      "PolicyName": name,
+    },
+    Aws.NO_VALUE
+  )
+
+def test_distinct_conditional_policies_are_accepted():
+  stack = Stack()
+  vpc = Vpc(stack, 'TestVpc')
+  Asg(
+    stack,
+    'TestAsg',
+    ami_id="test",
+    additional_iam_role_policies=[
+      _named_policy("AllowReadSecret"),
+      _conditional_policy(stack, "CondA", "AllowReadA"),
+      _conditional_policy(stack, "CondB", "AllowReadB")
+    ],
+    vpc=vpc
+  )
+  template = assertions.Template.from_stack(stack)
+  role = template.find_resources('AWS::IAM::Role')['TestAsgInstanceRole']
+  assert len([p for p in role['Properties']['Policies'] if 'Fn::If' in p]) == 2
+
+def test_duplicate_name_inside_conditional_policy_raises():
+  stack = Stack()
+  vpc = Vpc(stack, 'TestVpc')
+  with pytest.raises(ValueError, match="AllowReadA"):
+    Asg(
+      stack,
+      'TestAsg',
+      ami_id="test",
+      additional_iam_role_policies=[
+        _named_policy("AllowReadA"),
+        _conditional_policy(stack, "CondA", "AllowReadA")
+      ],
+      vpc=vpc
+    )
