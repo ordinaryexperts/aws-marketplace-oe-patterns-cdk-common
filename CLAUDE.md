@@ -53,7 +53,7 @@ The library provides CDK constructs that follow a consistent pattern:
    - Backup plan integration
    - CloudWatch alarms
    - User data customization
-   - Instance profile with configurable IAM policies
+   - Instance profile with configurable IAM policies (raises `ValueError` on duplicate inline policy names)
    - IMDSv2 hop limit (`imds_hop_limit`) for container workloads that reach the instance role
 
 3. **AppDeployPipeline (`app_deploy_pipeline.py`)**: CodePipeline-based deployment pipeline with:

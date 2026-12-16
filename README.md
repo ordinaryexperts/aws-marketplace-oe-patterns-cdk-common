@@ -14,13 +14,16 @@ Look the endpoint up at boot instead:
 redis = ElasticacheRedis(self, "Redis", vpc=vpc)
 
 with open("myapp/user_data.sh") as f:
-    user_data_contents = f.read().replace(
-        "# REDIS_ENDPOINT_WAIT\n", redis.wait_for_endpoint_user_data()
-    )
+    user_data_contents = f.read()
+assert "# REDIS_ENDPOINT_WAIT\n" in user_data_contents
+user_data_contents = user_data_contents.replace(
+    "# REDIS_ENDPOINT_WAIT\n", redis.wait_for_endpoint_user_data()
+)
 asg = Asg(
     self,
     "Asg",
     additional_iam_role_policies=[redis.describe_policy()],
+    create_and_update_timeout_minutes=25,
     user_data_contents=user_data_contents,
     ...
 )
@@ -41,9 +44,32 @@ The snippet waits up to `timeout_seconds` (default 300) for the cluster to be
 `available`, then exports `REDIS_HOST` and `REDIS_PORT`. If it times out it
 runs `cfn-signal --exit-code 1` for `signal_resource` (default `Asg`) and
 exits 1. `var_prefix` changes the variable names (Memcached defaults to
-`MEMCACHED_HOST`/`MEMCACHED_PORT`). Patterns that pass the endpoint through
-`user_data_variables` (e.g. `"RedisHost": ...attr_redis_endpoint_address`)
-should drop that variable and use `$REDIS_HOST` in the script.
+`MEMCACHED_HOST`/`MEMCACHED_PORT`).
+
+**Timeout budget:** the wait counts against the ASG's creation timeout. Add
+`timeout_seconds` to your ASG's `create_and_update_timeout_minutes`
+(Pixelfed uses 25).
+
+**Migrating a pattern:**
+
+* Replace any hand-written `elasticache:DescribeCacheClusters` policy (e.g.
+  `AllowDescribeRedisCluster`) with `describe_policy()` rather than adding
+  both. `Asg` raises `ValueError` on duplicate policy names.
+* Patterns that pass the endpoint through `user_data_variables` (e.g.
+  `"RedisHost": ...attr_redis_endpoint_address`) should drop that variable
+  and use `$REDIS_HOST` in the script.
+* Pattern tests that assert the old GetAtt (e.g. `RedisEndpoint.Address` in
+  the user data) must be flipped to assert it is gone.
+* Add a pattern unit test that checks the launch template user data contains
+  `describe-cache-clusters` (and not `RedisEndpoint`), so the placeholder
+  can't silently stop matching:
+
+  ```python
+  lt = template.find_resources("AWS::EC2::LaunchTemplate")["AsgLaunchTemplate"]
+  body = lt["Properties"]["LaunchTemplateData"]["UserData"]["Fn::Base64"]["Fn::Sub"][0]
+  assert "describe-cache-clusters" in body
+  assert "RedisEndpoint" not in body
+  ```
 
 ## Common Processes
 

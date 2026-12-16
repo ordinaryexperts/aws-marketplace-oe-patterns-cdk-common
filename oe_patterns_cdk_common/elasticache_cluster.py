@@ -200,6 +200,10 @@ class ElasticacheCluster(Construct):
         and use $REDIS_HOST / $REDIS_PORT in place of
         ${RedisCluster.RedisEndpoint.Address} / .Port.
 
+        Timeout budget: the wait runs inside the ASG's CreationPolicy window,
+        so add timeout_seconds to your ASG's create_and_update_timeout_minutes
+        (Pixelfed uses 25).
+
         The cluster is referenced as ${<logical id>} so Fn::Sub resolves it
         as a Ref (the cluster name). The snippet's own shell variables are
         written as brace-free $VAR so Fn::Sub leaves them alone."""
@@ -231,8 +235,10 @@ class ElasticacheCluster(Construct):
 {p}_STATUS="unknown"
 {p}_DEADLINE=$(( $(date +%s) + {timeout_seconds} ))
 while true; do
-  read -r {p}_STATUS {p}_HOST {p}_PORT <<< "$(aws elasticache describe-cache-clusters \\
+  IFS=$' \\t\\n' read -r {p}_STATUS {p}_HOST {p}_PORT <<< "$(aws elasticache describe-cache-clusters \\
       --region ${{AWS::Region}} \\
+      --cli-connect-timeout 10 \\
+      --cli-read-timeout 20 \\
       --cache-cluster-id {cluster} \\
       --show-cache-node-info \\
       --query 'CacheClusters[0].[CacheClusterStatus,{endpoint}.Address,{endpoint}.Port]' \\
@@ -253,6 +259,7 @@ while true; do
   echo "waiting for ElastiCache cluster {cluster} (status: ${p}_STATUS)"
   sleep {poll_interval_seconds}
 done
+unset {p}_STATUS {p}_DEADLINE
 export {p}_HOST {p}_PORT
 echo "ElastiCache cluster {cluster} endpoint: ${p}_HOST:${p}_PORT"
 """
