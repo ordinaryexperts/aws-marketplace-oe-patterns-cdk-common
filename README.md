@@ -1,5 +1,50 @@
 # aws-marketplace-oe-patterns-cdk-common
 
+## Usage notes
+
+### ElastiCache endpoint in user data
+
+Don't use `${RedisCluster.RedisEndpoint.Address}` / `.Port` (or
+`ConfigurationEndpoint` for Memcached) in ASG user data. CloudFormation can
+create the launch template while the cluster is still being created, before
+it has an endpoint, and those attributes then resolve to empty strings.
+Look the endpoint up at boot instead:
+
+```python
+redis = ElasticacheRedis(self, "Redis", vpc=vpc)
+
+with open("myapp/user_data.sh") as f:
+    user_data_contents = f.read().replace(
+        "# REDIS_ENDPOINT_WAIT\n", redis.wait_for_endpoint_user_data()
+    )
+asg = Asg(
+    self,
+    "Asg",
+    additional_iam_role_policies=[redis.describe_policy()],
+    user_data_contents=user_data_contents,
+    ...
+)
+Util.add_sg_ingress(redis, asg.sg)
+```
+
+```bash
+# myapp/user_data.sh -- put the snippet before the app config is written
+# REDIS_ENDPOINT_WAIT
+
+cat <<EOF > /opt/myapp/.env
+REDIS_HOST=$REDIS_HOST
+REDIS_PORT=$REDIS_PORT
+EOF
+```
+
+The snippet waits up to `timeout_seconds` (default 300) for the cluster to be
+`available`, then exports `REDIS_HOST` and `REDIS_PORT`. If it times out it
+runs `cfn-signal --exit-code 1` for `signal_resource` (default `Asg`) and
+exits 1. `var_prefix` changes the variable names (Memcached defaults to
+`MEMCACHED_HOST`/`MEMCACHED_PORT`). Patterns that pass the endpoint through
+`user_data_variables` (e.g. `"RedisHost": ...attr_redis_endpoint_address`)
+should drop that variable and use `$REDIS_HOST` in the script.
+
 ## Common Processes
 
 *Release a new version*

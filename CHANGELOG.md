@@ -1,5 +1,7 @@
 # Unreleased
 
+* Add `describe_policy()` and `wait_for_endpoint_user_data()` to `ElasticacheRedis` / `ElasticacheMemcached` (on the `ElasticacheCluster` base class). CloudFormation lets resources that depend on an `AWS::ElastiCache::CacheCluster` start at the cluster's CONFIGURATION_COMPLETE event, before the node has an endpoint, so `${RedisCluster.RedisEndpoint.Address}`/`.Port` in ASG user data can resolve to empty strings and break first boot (seen on Pixelfed). `wait_for_endpoint_user_data()` returns a bash snippet for `Fn::Sub` user data that polls `elasticache:DescribeCacheClusters` until the cluster is `available` with an endpoint, exports `REDIS_HOST`/`REDIS_PORT` (`MEMCACHED_HOST`/`MEMCACHED_PORT` for Memcached, which reads the configuration endpoint; the prefix is configurable), and on timeout (default 300 s) sends cfn-signal FAILURE and exits 1. `describe_policy()` is the matching IAM role policy (`AllowDescribe<Id>Cluster`), scoped to the cluster's ARN, for `Asg(additional_iam_role_policies=[...])`. Patterns should stop using `Fn::GetAtt` on the cache endpoint in user data; see the README.
+
 # 4.7.0
 
 * Bump `AuroraMysql` engine from `8.0.mysql_aurora.3.04.2` to `8.0.mysql_aurora.3.10.6` (current LTS). Aurora MySQL 3.04 is past end of standard support, so AWS force-upgrades clusters still running it.

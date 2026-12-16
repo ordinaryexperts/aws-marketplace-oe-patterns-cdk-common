@@ -67,7 +67,7 @@ The library provides CDK constructs that follow a consistent pattern:
 
 5. **Database Constructs**:
    - `aurora_cluster.py`: RDS Aurora clusters with multi-AZ support
-   - `elasticache_cluster.py`: Redis/Memcached clusters
+   - `elasticache_cluster.py`: Redis/Memcached clusters. Use `describe_policy()` and `wait_for_endpoint_user_data()` to get the endpoint at boot; `Fn::GetAtt` on the endpoint can resolve to an empty string in ASG user data
    - `db_secret.py`: Secrets Manager for database credentials
 
 6. **Storage**:
