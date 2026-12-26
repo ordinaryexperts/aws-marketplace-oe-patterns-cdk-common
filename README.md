@@ -71,6 +71,32 @@ exits 1. `var_prefix` changes the variable names (Memcached defaults to
   assert "RedisEndpoint" not in body
   ```
 
+### Valkey (Redis 7.2+)
+
+ElastiCache offers Redis 7.2+ only as Valkey, and only as a replication
+group. `ElasticacheValkey` is a drop-in replacement for `ElasticacheRedis`:
+keep the same construct id and an existing stack upgrades in place, keeping
+its data.
+
+```python
+redis = ElasticacheValkey(self, "Redis", vpc=vpc, custom_parameters={...})
+user_data = user_data.replace("# REDIS_ENDPOINT_WAIT\n", redis.wait_for_endpoint_user_data())
+asg = Asg(..., additional_iam_role_policies=[redis.describe_policy()],
+          create_and_update_timeout_minutes=<boot minutes> + 30)
+```
+
+It keeps the Redis OSS `<id>Cluster` exactly as it was, wraps it in the
+single-node `<id>ReplicationGroup`, and its `<id>ValkeyUpgrade` custom
+resource upgrades that group to Valkey (ElastiCache replicates the data to
+Valkey nodes and fails over; writes pause for a few seconds). The endpoint
+wait polls the replication group until it is available *and* runs Valkey
+(default timeout 30 minutes), and still exports `REDIS_HOST`/`REDIS_PORT`.
+Update pattern tests that look for `describe-cache-clusters` to look for
+`describe-replication-groups`.
+
+Don't change the node type parameter during the update that adds
+`ElasticacheValkey`.
+
 ## Common Processes
 
 *Release a new version*

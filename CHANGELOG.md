@@ -1,5 +1,15 @@
 # Unreleased
 
+# 4.10.0
+
+* Add `ElasticacheValkey`, for apps that need Redis 7.2+ (ElastiCache offers that only as Valkey). It is a drop-in replacement for `ElasticacheRedis` with the same construct id, and an existing stack updates to it in place without losing cache data:
+  * It keeps every `ElasticacheRedis` resource and parameter unchanged (`<id>Cluster` stays a Redis OSS 7.0 `CacheCluster`), because CloudFormation replaces a `CacheCluster` whose `Engine` changes, and a `CacheCluster` can't run Valkey anyway.
+  * It adds `<id>ReplicationGroup`, a single-node replication group with the existing cluster as primary (no data movement; the cluster's node endpoint keeps working), `<id>ValkeyParameterGroup` (the same `custom_parameters` in the `valkey8` family by default), and the `<id>ValkeyUpgrade` custom resource, which runs `ModifyReplicationGroup` to Valkey (`valkey_engine_version`, default `8.2`). `CreateReplicationGroup` rejects engine settings together with `PrimaryClusterId`, which is why this takes a custom resource.
+  * ElastiCache upgrades in place: it replicates the data to new Valkey nodes and fails over, keeping the cluster id and both endpoints. Reads work throughout and writes pause for a few seconds at failover. In the dev account a `cache.t3.micro` took about 15 minutes, with every key (lists, sorted sets) kept and no failed request at 13-second sampling.
+  * New stacks go through the same steps, so stack creation takes about 25 minutes longer.
+  * `describe_policy()` and `wait_for_endpoint_user_data()` target the replication group. The wait also waits until the group runs Valkey, with a 30-minute default timeout, so add 30 minutes to the ASG's `create_and_update_timeout_minutes`. Variables stay `REDIS_HOST` / `REDIS_PORT`.
+* `ElasticacheRedis` and `ElasticacheMemcached` are unchanged.
+
 # 4.9.0
 
 * Cut the `Asg` system log group's retention from 2 years (731 days) to 90 days. That group holds boot and OS output (cloud-init, syslog, auth.log), so anything sensitive that slips into it no longer persists for years. The app log group keeps 731 days. On stack update CloudFormation changes the existing group's retention in place, and CloudWatch then expires events older than 90 days, so pattern CHANGELOGs should say so.

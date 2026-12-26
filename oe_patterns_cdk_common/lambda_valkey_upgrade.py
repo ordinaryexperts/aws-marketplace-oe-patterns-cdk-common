@@ -46,7 +46,7 @@ def wait_available(client, replication_group_id, deadline):
 def handler(event, context):
     try:
         if event["RequestType"] == "Delete":
-            cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+            cfnresponse.send(event, context, cfnresponse.SUCCESS, {}, event.get("PhysicalResourceId"))
             return
 
         props = event["ResourceProperties"]
@@ -84,4 +84,5 @@ def handler(event, context):
         }, replication_group_id)
     except Exception as e:
         traceback.print_exc()
-        cfnresponse.send(event, context, cfnresponse.FAILED, {}, reason=str(e))
+        # keep the physical id on a failed update so CloudFormation doesn't see a replacement
+        cfnresponse.send(event, context, cfnresponse.FAILED, {}, event.get("PhysicalResourceId"), reason=str(e))
