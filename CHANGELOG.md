@@ -1,5 +1,7 @@
 # Unreleased
 
+# 4.10.0
+
 * Add `ElasticacheValkey`, for apps that need Redis 7.2+ (ElastiCache offers that only as Valkey). It is a drop-in replacement for `ElasticacheRedis` with the same construct id, and an existing stack updates to it in place without losing cache data:
   * It keeps every `ElasticacheRedis` resource and parameter unchanged (`<id>Cluster` stays a Redis OSS 7.0 `CacheCluster`), because CloudFormation replaces a `CacheCluster` whose `Engine` changes, and a `CacheCluster` can't run Valkey anyway.
   * It adds `<id>ReplicationGroup`, a single-node replication group with the existing cluster as primary (no data movement; the cluster's node endpoint keeps working), `<id>ValkeyParameterGroup` (the same `custom_parameters` in the `valkey8` family by default), and the `<id>ValkeyUpgrade` custom resource, which runs `ModifyReplicationGroup` to Valkey (`valkey_engine_version`, default `8.2`). `CreateReplicationGroup` rejects engine settings together with `PrimaryClusterId`, which is why this takes a custom resource.
