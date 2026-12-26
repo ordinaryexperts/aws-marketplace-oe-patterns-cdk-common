@@ -1,3 +1,4 @@
+import os
 import re
 
 from aws_cdk import (
@@ -5,7 +6,10 @@ from aws_cdk import (
     aws_ec2,
     aws_elasticache,
     aws_iam,
-    CfnParameter
+    aws_lambda,
+    CfnParameter,
+    CustomResource,
+    Duration
 )
 
 from constructs import Construct
@@ -336,3 +340,275 @@ class ElasticacheRedis(ElasticacheCluster):
             custom_parameters=custom_parameters,
             default_instance_type=default_instance_type,
             **props)
+
+
+
+# Returns the NodeType it was created with, on every later update too (kept in
+# the physical id). ElasticacheValkey's wrapped cluster takes its node type
+# from here so that changing the node type parameter never modifies it.
+NODE_TYPE_PIN_CODE = '''import cfnresponse
+
+def handler(event, context):
+    try:
+        if event["RequestType"] == "Create":
+            value = event["ResourceProperties"]["NodeType"]
+        else:
+            value = event["PhysicalResourceId"].split("|", 1)[1]
+        cfnresponse.send(event, context, cfnresponse.SUCCESS, {"NodeType": value}, "node-type-pin|" + value)
+    except Exception as e:
+        cfnresponse.send(event, context, cfnresponse.FAILED, {}, event.get("PhysicalResourceId"), reason=str(e))
+'''
+
+
+class ElasticacheValkey(ElasticacheRedis):
+    """Valkey cache that existing ElasticacheRedis stacks can update to in
+    place, keeping their data and endpoints.
+
+    CloudFormation can't do this with one resource: AWS::ElastiCache::CacheCluster
+    only runs memcached/redis (changing Engine replaces it, losing the data),
+    and CreateReplicationGroup rejects Engine/EngineVersion/
+    CacheParameterGroupName when given PrimaryClusterId. So this construct
+    keeps ElasticacheRedis's resources exactly as they are (same logical IDs:
+    <id>Cluster, <id>ParameterGroup, <id>Sg, <id>SubnetGroup and the two
+    parameters) and adds:
+
+    * <id>ReplicationGroup: a single-node replication group with the existing
+      cluster as its primary (no data movement; the cluster's node endpoint
+      keeps working),
+    * <id>ValkeyParameterGroup: the same custom_parameters in the valkey
+      family,
+    * <id>ValkeyUpgrade: a custom resource that runs ModifyReplicationGroup to
+      Valkey. ElastiCache does that in place: it replicates the data to new
+      Valkey nodes and fails over; reads are served throughout and writes
+      pause for a few seconds at failover.
+
+    A new stack goes through the same steps (Redis OSS 7.0 cluster, wrap,
+    upgrade), so new and updated stacks end up identical. Swap
+    ElasticacheRedis(self, "Redis", ...) for ElasticacheValkey(self, "Redis",
+    ...) with the same id to migrate a pattern.
+
+    After the upgrade the CacheCluster resource still says redis/7.0 in the
+    template. CloudFormation only acts on it when one of its properties
+    changes, and it must not change: ElastiCache rejects modifying a cluster
+    that belongs to a replication group, and the rollback fails the same way.
+    So its node type comes from <id>ClusterNodeTypePin, which keeps the value
+    it was created with, and changes to the node type parameter are applied to
+    the replication group by <id>ValkeyUpgrade. Don't change the node type in
+    the stack update that introduces this construct: the cluster is resized
+    before it is wrapped, and if that update later rolls back, CloudFormation
+    can't resize the now-wrapped cluster back. Use describe_policy() and
+    wait_for_endpoint_user_data() (both target the replication group here,
+    and the wait also waits for the engine to be Valkey) as with
+    ElasticacheRedis."""
+
+    def __init__(
+            self,
+            scope: Construct,
+            id: str,
+            vpc: Vpc,
+            allowed_instance_types: 'list[str]' = [],
+            custom_parameters: dict = {},
+            default_instance_type: str = 'cache.t3.micro',
+            valkey_engine_version: str = "8.2",
+            **props):
+
+        super().__init__(
+            scope,
+            id,
+            vpc=vpc,
+            allowed_instance_types=allowed_instance_types,
+            custom_parameters=custom_parameters,
+            default_instance_type=default_instance_type,
+            **props)
+
+        # The wrapped cluster can't be modified any more ("Cannot modify a
+        # cache cluster when it's part of a replication group"; the rollback
+        # fails the same way, leaving UPDATE_ROLLBACK_FAILED). So its
+        # CacheNodeType comes from a pin that captures the parameter once and
+        # keeps returning that value; node type changes go to the replication
+        # group through <id>ValkeyUpgrade. Switching from the Ref to the pin
+        # resolves to the same value, so CloudFormation leaves the cluster be.
+        self.node_type_pin_lambda = aws_lambda.Function(
+            self,
+            "NodeTypePinLambda",
+            runtime=aws_lambda.Runtime.PYTHON_3_13,
+            timeout=Duration.seconds(30),
+            handler="index.handler",
+            code=aws_lambda.Code.from_inline(NODE_TYPE_PIN_CODE)
+        )
+        self.node_type_pin_lambda.node.default_child.override_logical_id(f"{id}NodeTypePinLambda")
+        self.node_type_pin_lambda.role.node.default_child.override_logical_id(f"{id}NodeTypePinLambdaRole")
+        self.node_type_pin = CustomResource(
+            self,
+            "ClusterNodeTypePin",
+            service_token=self.node_type_pin_lambda.function_arn,
+            properties={
+                "NodeType": self.elasticache_cluster_cache_node_type_param.value_as_string
+            }
+        )
+        self.node_type_pin.node.default_child.override_logical_id(f"{id}ClusterNodeTypePin")
+        self.elasticache_cluster.cache_node_type = self.node_type_pin.get_att_string("NodeType")
+
+        if not re.fullmatch(r"(7\.2|8\.[0-9]+|9\.[0-9]+)", valkey_engine_version):
+            raise ValueError(f"valkey_engine_version must be a Valkey major.minor ElastiCache offers (7.2, 8.x, 9.x), got {valkey_engine_version!r}")
+        self.valkey_engine_version = valkey_engine_version
+        self.valkey_parameter_group_family = "valkey" + valkey_engine_version.split(".")[0]
+
+        self.valkey_parameter_group = aws_elasticache.CfnParameterGroup(
+            self,
+            "ValkeyParameterGroup",
+            cache_parameter_group_family=self.valkey_parameter_group_family,
+            description="ElastiCache Valkey parameter group",
+            properties=custom_parameters
+        )
+        self.valkey_parameter_group.override_logical_id(f"{id}ValkeyParameterGroup")
+
+        # Only the properties CreateReplicationGroup accepts with
+        # PrimaryClusterId; engine, version, parameter group, subnet group,
+        # security groups and node type come from the cluster.
+        self.replication_group = aws_elasticache.CfnReplicationGroup(
+            self,
+            "ReplicationGroup",
+            automatic_failover_enabled=False,
+            primary_cluster_id=self.elasticache_cluster.ref,
+            replication_group_description=f"{id} replication group"
+        )
+        self.replication_group_logical_id = f"{id}ReplicationGroup"
+        self.replication_group.override_logical_id(self.replication_group_logical_id)
+
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "lambda_valkey_upgrade.py")) as f:
+            lambda_code = f.read()
+        self.valkey_upgrade_lambda = aws_lambda.Function(
+            self,
+            "ValkeyUpgradeLambda",
+            runtime=aws_lambda.Runtime.PYTHON_3_13,
+            timeout=Duration.seconds(900),
+            handler="index.handler",
+            code=aws_lambda.Code.from_inline(lambda_code)
+        )
+        self.valkey_upgrade_lambda.node.default_child.override_logical_id(f"{id}ValkeyUpgradeLambda")
+        self.valkey_upgrade_lambda.role.node.default_child.override_logical_id(f"{id}ValkeyUpgradeLambdaRole")
+        elasticache_arn = f"arn:{Aws.PARTITION}:elasticache:{Aws.REGION}:{Aws.ACCOUNT_ID}"
+        self.valkey_upgrade_policy = aws_iam.Policy(
+            self,
+            "ValkeyUpgradePolicy",
+            statements=[
+                aws_iam.PolicyStatement(
+                    actions=[
+                        "elasticache:DescribeReplicationGroups",
+                        "elasticache:ModifyReplicationGroup"
+                    ],
+                    resources=[f"{elasticache_arn}:replicationgroup:{self.replication_group.ref}"]
+                ),
+                # the engine change creates new member nodes, so their ids aren't known here
+                aws_iam.PolicyStatement(
+                    actions=[
+                        "elasticache:DescribeCacheClusters",
+                        "elasticache:ModifyReplicationGroup"
+                    ],
+                    resources=[f"{elasticache_arn}:cluster:*"]
+                ),
+                aws_iam.PolicyStatement(
+                    actions=["elasticache:ModifyReplicationGroup"],
+                    resources=[f"{elasticache_arn}:parametergroup:{self.valkey_parameter_group.ref}"]
+                )
+            ]
+        )
+        self.valkey_upgrade_policy.node.default_child.override_logical_id(f"{id}ValkeyUpgradePolicy")
+        self.valkey_upgrade_lambda.role.attach_inline_policy(self.valkey_upgrade_policy)
+        self.valkey_upgrade = CustomResource(
+            self,
+            "ValkeyUpgrade",
+            service_token=self.valkey_upgrade_lambda.function_arn,
+            properties={
+                "ReplicationGroupId": self.replication_group.ref,
+                "EngineVersion": self.valkey_engine_version,
+                "CacheParameterGroupName": self.valkey_parameter_group.ref,
+                "CacheNodeType": self.elasticache_cluster_cache_node_type_param.value_as_string
+            }
+        )
+        self.valkey_upgrade.node.default_child.override_logical_id(f"{id}ValkeyUpgrade")
+        self.valkey_upgrade.node.add_dependency(self.valkey_upgrade_policy)
+
+    def describe_policy(self):
+        """IAM role policy allowing elasticache:DescribeReplicationGroups on
+        this replication group only; wait_for_endpoint_user_data() needs it."""
+        return aws_iam.CfnRole.PolicyProperty(
+            policy_document=aws_iam.PolicyDocument(
+                statements=[
+                    aws_iam.PolicyStatement(
+                        effect=aws_iam.Effect.ALLOW,
+                        actions=[
+                            "elasticache:DescribeReplicationGroups"
+                        ],
+                        resources=[
+                            f"arn:{Aws.PARTITION}:elasticache:{Aws.REGION}:{Aws.ACCOUNT_ID}:replicationgroup:{self.replication_group.ref}"
+                        ]
+                    )
+                ]
+            ),
+            policy_name=f"AllowDescribe{self.replication_group_logical_id}"
+        )
+
+    def wait_for_endpoint_user_data(
+            self,
+            var_prefix: str = "REDIS",
+            timeout_seconds: int = 1800,
+            signal_resource: str = "Asg",
+            poll_interval_seconds: int = 10):
+        """Like ElasticacheRedis.wait_for_endpoint_user_data(), but polls
+        DescribeReplicationGroups and waits until the group is `available`
+        AND runs Valkey, then exports <var_prefix>_HOST/_PORT (the group's
+        primary endpoint). On a new stack, or the update that migrates an
+        existing one, the Valkey upgrade can still be running when instances
+        boot; the default timeout (30 minutes) covers it, so add it to the
+        ASG's create_and_update_timeout_minutes. var_prefix defaults to REDIS
+        so apps keep their REDIS_HOST/REDIS_PORT settings."""
+        if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", var_prefix or ""):
+            raise ValueError(f"var_prefix must be an upper-case shell variable name, got {var_prefix!r}")
+        if not re.fullmatch(r"[A-Za-z0-9]+", signal_resource or ""):
+            raise ValueError(f"signal_resource must be a CloudFormation logical ID, got {signal_resource!r}")
+        if timeout_seconds < 1 or poll_interval_seconds < 0:
+            raise ValueError("timeout_seconds must be >= 1 and poll_interval_seconds >= 0")
+
+        p = var_prefix
+        group = "${" + self.replication_group_logical_id + "}"
+        return f"""
+# {self.replication_group_logical_id} endpoint
+# Looked up at boot rather than with Fn::GetAtt, and only once the group is
+# available and runs Valkey: on a new stack or the update that migrates from
+# Redis OSS, the in-place engine upgrade can still be running. Generated by
+# oe-patterns-cdk-common.
+{p}_HOST=""
+{p}_PORT=""
+{p}_STATUS="unknown"
+{p}_ENGINE="unknown"
+{p}_DEADLINE=$(( $(date +%s) + {timeout_seconds} ))
+while true; do
+  IFS=$' \\t\\n' read -r {p}_STATUS {p}_ENGINE {p}_HOST {p}_PORT <<< "$(aws elasticache describe-replication-groups \\
+      --region ${{AWS::Region}} \\
+      --cli-connect-timeout 10 \\
+      --cli-read-timeout 20 \\
+      --replication-group-id {group} \\
+      --query 'ReplicationGroups[0].[Status,Engine,NodeGroups[0].PrimaryEndpoint.Address,NodeGroups[0].PrimaryEndpoint.Port]' \\
+      --output text || true)"
+  if [ -z "${p}_STATUS" ]; then
+    {p}_STATUS="unknown"
+  fi
+  if [ "${p}_STATUS" = "available" ] && [ "${p}_ENGINE" = "valkey" ] && [ -n "${p}_HOST" ] && [ "${p}_HOST" != "None" ] && [ -n "${p}_PORT" ] && [ "${p}_PORT" != "None" ]; then
+    break
+  fi
+  {p}_HOST=""
+  {p}_PORT=""
+  if [ "$(date +%s)" -ge "${p}_DEADLINE" ]; then
+    echo "ERROR: ElastiCache replication group {group} is not an available Valkey group after {timeout_seconds} seconds (last status: ${p}_STATUS, engine: ${p}_ENGINE)"
+    cfn-signal --exit-code 1 --stack ${{AWS::StackName}} --resource {signal_resource} --region ${{AWS::Region}}
+    exit 1
+  fi
+  echo "waiting for ElastiCache replication group {group} (status: ${p}_STATUS, engine: ${p}_ENGINE)"
+  sleep {poll_interval_seconds}
+done
+unset {p}_STATUS {p}_ENGINE {p}_DEADLINE
+export {p}_HOST {p}_PORT
+echo "ElastiCache replication group {group} endpoint: ${p}_HOST:${p}_PORT"
+"""
