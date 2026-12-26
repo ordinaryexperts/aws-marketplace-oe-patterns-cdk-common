@@ -1,5 +1,7 @@
 # Unreleased
 
+# 4.9.0
+
 * Cut the `Asg` system log group's retention from 2 years (731 days) to 90 days. That group holds boot and OS output (cloud-init, syslog, auth.log), so anything sensitive that slips into it no longer persists for years. The app log group keeps 731 days. On stack update CloudFormation changes the existing group's retention in place, and CloudWatch then expires events older than 90 days, so pattern CHANGELOGs should say so.
 
 # 4.8.0
