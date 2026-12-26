@@ -420,6 +420,9 @@ def test_valkey_replication_group_lambda_permissions():
   mutate = json.dumps(by_action["elasticache:DeleteReplicationGroup"]["Resource"])
   assert ":replicationgroup:" in mutate and '"-rg"' in mutate
   assert "replicationgroup:*" not in mutate
+  # CreateReplicationGroup is also authorized against parameter groups
+  # (AccessDenied on parametergroup:* in testing)
+  assert ":parametergroup:*" in mutate
 
 
 def test_valkey_node_type_pin():

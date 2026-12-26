@@ -513,12 +513,18 @@ class ElasticacheValkey(ElasticacheRedis):
                         "elasticache:ModifyReplicationGroup",
                         "elasticache:DeleteReplicationGroup"
                     ],
+                    # Only this stack's group name. ElastiCache also authorizes
+                    # these calls against the related resources (Create was
+                    # denied on parametergroup:* in testing, and the engine
+                    # upgrade replaces the member nodes), so those are allowed
+                    # by type.
                     resources=[
                         Fn.join("", [elasticache_arn, ":replicationgroup:", replication_group_id]),
-                        # the engine upgrade replaces the member nodes, so their ids aren't known here
                         f"{elasticache_arn}:cluster:*",
-                        f"{elasticache_arn}:parametergroup:{self.valkey_parameter_group.ref}",
-                        f"{elasticache_arn}:subnetgroup:{self.elasticache_subnet_group.ref}"
+                        f"{elasticache_arn}:parametergroup:*",
+                        f"{elasticache_arn}:subnetgroup:*",
+                        f"{elasticache_arn}:securitygroup:*",
+                        f"{elasticache_arn}:usergroup:*"
                     ]
                 )
             ]
