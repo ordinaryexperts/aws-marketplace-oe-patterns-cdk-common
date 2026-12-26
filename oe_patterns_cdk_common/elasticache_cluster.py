@@ -9,7 +9,8 @@ from aws_cdk import (
     aws_lambda,
     CfnParameter,
     CustomResource,
-    Duration
+    Duration,
+    Fn
 )
 
 from constructs import Construct
@@ -372,15 +373,21 @@ class ElasticacheValkey(ElasticacheRedis):
     <id>Cluster, <id>ParameterGroup, <id>Sg, <id>SubnetGroup and the two
     parameters) and adds:
 
-    * <id>ReplicationGroup: a single-node replication group with the existing
-      cluster as its primary (no data movement; the cluster's node endpoint
-      keeps working),
     * <id>ValkeyParameterGroup: the same custom_parameters in the valkey
       family,
-    * <id>ValkeyUpgrade: a custom resource that runs ModifyReplicationGroup to
-      Valkey. ElastiCache does that in place: it replicates the data to new
-      Valkey nodes and fails over; reads are served throughout and writes
-      pause for a few seconds at failover.
+    * <id>ReplicationGroup (Custom::ValkeyReplicationGroup): wraps the
+      existing cluster in a single-node replication group (no data movement;
+      the cluster's node endpoint keeps working) and runs
+      ModifyReplicationGroup to Valkey. ElastiCache does that in place: it
+      replicates the data to new Valkey nodes and fails over; reads are
+      served throughout and writes pause for a few seconds at failover. It is
+      a custom resource because deleting a native ReplicationGroup also
+      deletes its member clusters: a rolled-back update would destroy the
+      stack's original cluster. This one never deletes the cluster outside a
+      stack deletion: a Redis OSS group is deleted with RetainPrimaryCluster,
+      and a Valkey group (ElastiCache can't retain a Valkey primary) is left
+      in place when an update rolls back and adopted by the next update,
+    * <id>ClusterNodeTypePin (see below).
 
     A new stack goes through the same steps (Redis OSS 7.0 cluster, wrap,
     upgrade), so new and updated stacks end up identical. Swap
@@ -393,7 +400,7 @@ class ElasticacheValkey(ElasticacheRedis):
     that belongs to a replication group, and the rollback fails the same way.
     So its node type comes from <id>ClusterNodeTypePin, which keeps the value
     it was created with, and changes to the node type parameter are applied to
-    the replication group by <id>ValkeyUpgrade. Don't change the node type in
+    the replication group by <id>ReplicationGroup. Don't change the node type in
     the stack update that introduces this construct: the cluster is resized
     before it is wrapped, and if that update later rolls back, CloudFormation
     can't resize the now-wrapped cluster back. Use describe_policy() and
@@ -426,7 +433,7 @@ class ElasticacheValkey(ElasticacheRedis):
         # fails the same way, leaving UPDATE_ROLLBACK_FAILED). So its
         # CacheNodeType comes from a pin that captures the parameter once and
         # keeps returning that value; node type changes go to the replication
-        # group through <id>ValkeyUpgrade. Switching from the Ref to the pin
+        # group through <id>ReplicationGroup. Switching from the Ref to the pin
         # resolves to the same value, so CloudFormation leaves the cluster be.
         self.node_type_pin_lambda = aws_lambda.Function(
             self,
@@ -463,72 +470,85 @@ class ElasticacheValkey(ElasticacheRedis):
         )
         self.valkey_parameter_group.override_logical_id(f"{id}ValkeyParameterGroup")
 
-        # Only the properties CreateReplicationGroup accepts with
-        # PrimaryClusterId; engine, version, parameter group, subnet group,
-        # security groups and node type come from the cluster.
-        self.replication_group = aws_elasticache.CfnReplicationGroup(
-            self,
-            "ReplicationGroup",
-            automatic_failover_enabled=False,
-            primary_cluster_id=self.elasticache_cluster.ref,
-            replication_group_description=f"{id} replication group"
-        )
-        self.replication_group_logical_id = f"{id}ReplicationGroup"
-        self.replication_group.override_logical_id(self.replication_group_logical_id)
-
+        # The replication group is a custom resource, not
+        # AWS::ElastiCache::ReplicationGroup: deleting a native one also
+        # deletes its member clusters, so a rolled-back update would destroy
+        # the stack's original cluster and its data (seen in testing). See
+        # lambda_valkey_upgrade.py for how Delete keeps the cluster.
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "lambda_valkey_upgrade.py")) as f:
             lambda_code = f.read()
-        self.valkey_upgrade_lambda = aws_lambda.Function(
+        self.replication_group_lambda = aws_lambda.Function(
             self,
-            "ValkeyUpgradeLambda",
+            "ReplicationGroupLambda",
             runtime=aws_lambda.Runtime.PYTHON_3_13,
             timeout=Duration.seconds(900),
             handler="index.handler",
             code=aws_lambda.Code.from_inline(lambda_code)
         )
-        self.valkey_upgrade_lambda.node.default_child.override_logical_id(f"{id}ValkeyUpgradeLambda")
-        self.valkey_upgrade_lambda.role.node.default_child.override_logical_id(f"{id}ValkeyUpgradeLambdaRole")
+        self.replication_group_lambda.node.default_child.override_logical_id(f"{id}ReplicationGroupLambda")
+        self.replication_group_lambda.role.node.default_child.override_logical_id(f"{id}ReplicationGroupLambdaRole")
+        # ElastiCache cluster ids are at most 20 characters here (CloudFormation
+        # generated), so this stays under the 40-character group id limit.
+        replication_group_id = Fn.join("", [self.elasticache_cluster.ref, "-rg"])
         elasticache_arn = f"arn:{Aws.PARTITION}:elasticache:{Aws.REGION}:{Aws.ACCOUNT_ID}"
-        self.valkey_upgrade_policy = aws_iam.Policy(
+        self.replication_group_policy = aws_iam.Policy(
             self,
-            "ValkeyUpgradePolicy",
+            "ReplicationGroupPolicy",
             statements=[
                 aws_iam.PolicyStatement(
                     actions=[
                         "elasticache:DescribeReplicationGroups",
-                        "elasticache:ModifyReplicationGroup"
+                        "elasticache:DescribeCacheClusters"
                     ],
-                    resources=[f"{elasticache_arn}:replicationgroup:{self.replication_group.ref}"]
+                    resources=["*"]
                 ),
-                # the engine change creates new member nodes, so their ids aren't known here
+                # Delete behaves differently for stack deletion and update rollback
+                aws_iam.PolicyStatement(
+                    actions=["cloudformation:DescribeStacks"],
+                    resources=[Aws.STACK_ID]
+                ),
                 aws_iam.PolicyStatement(
                     actions=[
-                        "elasticache:DescribeCacheClusters",
-                        "elasticache:ModifyReplicationGroup"
+                        "elasticache:CreateReplicationGroup",
+                        "elasticache:ModifyReplicationGroup",
+                        "elasticache:DeleteReplicationGroup"
                     ],
-                    resources=[f"{elasticache_arn}:cluster:*"]
-                ),
-                aws_iam.PolicyStatement(
-                    actions=["elasticache:ModifyReplicationGroup"],
-                    resources=[f"{elasticache_arn}:parametergroup:{self.valkey_parameter_group.ref}"]
+                    # Only this stack's group name. ElastiCache also authorizes
+                    # these calls against the related resources (Create was
+                    # denied on parametergroup:* in testing, and the engine
+                    # upgrade replaces the member nodes), so those are allowed
+                    # by type.
+                    resources=[
+                        Fn.join("", [elasticache_arn, ":replicationgroup:", replication_group_id]),
+                        f"{elasticache_arn}:cluster:*",
+                        f"{elasticache_arn}:parametergroup:*",
+                        f"{elasticache_arn}:subnetgroup:*",
+                        f"{elasticache_arn}:securitygroup:*",
+                        f"{elasticache_arn}:usergroup:*"
+                    ]
                 )
             ]
         )
-        self.valkey_upgrade_policy.node.default_child.override_logical_id(f"{id}ValkeyUpgradePolicy")
-        self.valkey_upgrade_lambda.role.attach_inline_policy(self.valkey_upgrade_policy)
-        self.valkey_upgrade = CustomResource(
+        self.replication_group_policy.node.default_child.override_logical_id(f"{id}ReplicationGroupPolicy")
+        self.replication_group_lambda.role.attach_inline_policy(self.replication_group_policy)
+        self.replication_group = CustomResource(
             self,
-            "ValkeyUpgrade",
-            service_token=self.valkey_upgrade_lambda.function_arn,
+            "ReplicationGroup",
+            resource_type="Custom::ValkeyReplicationGroup",
+            service_token=self.replication_group_lambda.function_arn,
             properties={
-                "ReplicationGroupId": self.replication_group.ref,
+                "ReplicationGroupId": replication_group_id,
+                "PrimaryClusterId": self.elasticache_cluster.ref,
+                "Description": f"{id} replication group",
                 "EngineVersion": self.valkey_engine_version,
                 "CacheParameterGroupName": self.valkey_parameter_group.ref,
                 "CacheNodeType": self.elasticache_cluster_cache_node_type_param.value_as_string
             }
         )
-        self.valkey_upgrade.node.default_child.override_logical_id(f"{id}ValkeyUpgrade")
-        self.valkey_upgrade.node.add_dependency(self.valkey_upgrade_policy)
+        self.replication_group_logical_id = f"{id}ReplicationGroup"
+        self.replication_group.node.default_child.override_logical_id(self.replication_group_logical_id)
+        # the policy must exist for Create and still exist for Delete
+        self.replication_group.node.add_dependency(self.replication_group_policy)
 
     def describe_policy(self):
         """IAM role policy allowing elasticache:DescribeReplicationGroups on
