@@ -34,6 +34,9 @@ from oe_patterns_cdk_common.vpc import Vpc
 class Asg(Construct):
 
     TWO_YEARS_IN_DAYS=731
+    # The system log group holds boot and OS output (cloud-init, syslog, auth); keep it
+    # short so anything sensitive that slips into it does not persist for years.
+    SYSTEM_LOG_RETENTION_IN_DAYS=90
 
     GRAVITON_INSTANCE_TYPES = [
         "t4g.nano", "t4g.micro", "t4g.small", "t4g.medium", "t4g.large", "t4g.xlarge", "t4g.2xlarge",
@@ -183,7 +186,7 @@ class Asg(Construct):
         self.system_log_group = aws_logs.CfnLogGroup(
             self,
             "SystemLogGroup",
-            retention_in_days=Asg.TWO_YEARS_IN_DAYS
+            retention_in_days=Asg.SYSTEM_LOG_RETENTION_IN_DAYS
         )
         self.system_log_group.cfn_options.update_replace_policy = CfnDeletionPolicy.RETAIN
         self.system_log_group.cfn_options.deletion_policy = CfnDeletionPolicy.RETAIN

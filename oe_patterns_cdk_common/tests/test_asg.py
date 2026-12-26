@@ -378,3 +378,17 @@ def test_duplicate_name_inside_conditional_policy_raises():
       ],
       vpc=vpc
     )
+
+def test_log_group_retention():
+  stack = Stack()
+  vpc = Vpc(stack, 'TestVpc')
+  Asg(
+    stack,
+    'TestAsg',
+    ami_id="test",
+    vpc=vpc
+  )
+  template = assertions.Template.from_stack(stack)
+  log_groups = template.find_resources('AWS::Logs::LogGroup')
+  assert log_groups['TestAsgSystemLogGroup']['Properties']['RetentionInDays'] == 90
+  assert log_groups['TestAsgAppLogGroup']['Properties']['RetentionInDays'] == 731
