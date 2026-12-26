@@ -1,5 +1,7 @@
 # Unreleased
 
+* Fix `ElasticacheValkey` (4.10.0) deleting the stack's original cache cluster when the update that adds it rolls back. A native `AWS::ElastiCache::ReplicationGroup` deletes its member clusters when it is deleted, and in a rolled-back update CloudFormation deletes the new replication group, taking the original Redis OSS cluster and its data with it (seen in the dev account: "Cache cluster deleted", after which CloudFormation treated `<id>Cluster` as gone). `<id>ReplicationGroup` is now a `Custom::ValkeyReplicationGroup` custom resource (`<id>ReplicationGroupLambda`). It wraps the cluster on create and upgrades it to Valkey / applies node type changes on create and update (replacing `<id>ValkeyUpgrade`). It deletes the group with `RetainPrimaryCluster`, so after a rollback the stack's cluster is standalone again with its data, and stack deletion removes the cluster through `<id>Cluster`. A cluster that is already in a replication group (for example after an interrupted rollback) is adopted on create. Don't use 4.10.0; no pattern release uses it.
+
 # 4.10.0
 
 * Add `ElasticacheValkey`, for apps that need Redis 7.2+ (ElastiCache offers that only as Valkey). It is a drop-in replacement for `ElasticacheRedis` with the same construct id, and an existing stack updates to it in place without losing cache data:
