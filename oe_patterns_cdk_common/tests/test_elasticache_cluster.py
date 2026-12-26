@@ -362,18 +362,26 @@ def test_valkey_keeps_every_redis_resource_unchanged():
     assert valkey_params[name] == redis_params[name]
 
 
-def test_valkey_wraps_the_cluster_with_only_accepted_properties():
+def test_valkey_replication_group_is_a_custom_resource():
+  # A native AWS::ElastiCache::ReplicationGroup deletes its member clusters
+  # when it is deleted, so a rolled-back update would destroy the stack's
+  # original cluster. The custom resource keeps it.
   stack, _, _ = _valkey_stack()
-  group = _resources(stack)["RedisReplicationGroup"]
-  assert group["Type"] == "AWS::ElastiCache::ReplicationGroup"
-  # CreateReplicationGroup rejects Engine, EngineVersion,
-  # CacheParameterGroupName and TransitEncryptionEnabled with PrimaryClusterId,
-  # and a single node can't have automatic failover.
-  assert group["Properties"] == {
-    "AutomaticFailoverEnabled": False,
-    "PrimaryClusterId": {"Ref": "RedisCluster"},
-    "ReplicationGroupDescription": "Redis replication group"
-  }
+  resources = _resources(stack)
+  assert not [r for r in resources.values() if r["Type"] == "AWS::ElastiCache::ReplicationGroup"]
+  group = resources["RedisReplicationGroup"]
+  assert group["Type"] == "Custom::ValkeyReplicationGroup"
+  props = group["Properties"]
+  assert props["PrimaryClusterId"] == {"Ref": "RedisCluster"}
+  assert props["ReplicationGroupId"] == {"Fn::Join": ["", [{"Ref": "RedisCluster"}, "-rg"]]}
+  assert props["EngineVersion"] == "8.2"
+  assert props["CacheParameterGroupName"] == {"Ref": "RedisValkeyParameterGroup"}
+  assert props["CacheNodeType"] == {"Ref": "RedisClusterCacheNodeType"}
+  assert props["ServiceToken"] == {"Fn::GetAtt": ["RedisReplicationGroupLambda", "Arn"]}
+  assert "RedisReplicationGroupPolicy" in group["DependsOn"]
+  fn = resources["RedisReplicationGroupLambda"]["Properties"]
+  assert fn["Timeout"] == 900
+  assert "RetainPrimaryCluster=retain" in fn["Code"]["ZipFile"]
 
 
 def test_valkey_parameter_group_family_and_parameters():
@@ -391,20 +399,30 @@ def test_valkey_rejects_unsupported_versions(bad):
     _valkey_stack(valkey_engine_version=bad)
 
 
-def test_valkey_upgrade_custom_resource():
+def test_valkey_replication_group_lambda_permissions():
   stack, _, _ = _valkey_stack()
-  resources = _resources(stack)
-  upgrade = resources["RedisValkeyUpgrade"]
-  assert upgrade["Properties"]["ReplicationGroupId"] == {"Ref": "RedisReplicationGroup"}
-  assert upgrade["Properties"]["EngineVersion"] == "8.2"
-  assert upgrade["Properties"]["CacheParameterGroupName"] == {"Ref": "RedisValkeyParameterGroup"}
-  assert upgrade["Properties"]["ServiceToken"] == {"Fn::GetAtt": ["RedisValkeyUpgradeLambda", "Arn"]}
-  assert "RedisValkeyUpgradePolicy" in upgrade["DependsOn"]
-  assert upgrade["Properties"]["CacheNodeType"] == {"Ref": "RedisClusterCacheNodeType"}
-  fn = resources["RedisValkeyUpgradeLambda"]["Properties"]
-  assert fn["Timeout"] == 900
-  assert fn["Handler"] == "index.handler"
-  assert "modify_replication_group" in fn["Code"]["ZipFile"]
+  statements = _resources(stack)["RedisReplicationGroupPolicy"]["Properties"]["PolicyDocument"]["Statement"]
+  by_action = {}
+  for st in statements:
+    for a in (st["Action"] if isinstance(st["Action"], list) else [st["Action"]]):
+      by_action[a] = st
+  assert by_action["cloudformation:DescribeStacks"]["Resource"] == {"Ref": "AWS::StackId"}
+  assert set(by_action) == {
+    "cloudformation:DescribeStacks",
+    "elasticache:DescribeReplicationGroups",
+    "elasticache:DescribeCacheClusters",
+    "elasticache:CreateReplicationGroup",
+    "elasticache:ModifyReplicationGroup",
+    "elasticache:DeleteReplicationGroup"
+  }
+  # mutations only on this stack's group name (plus the member nodes and
+  # its own parameter and subnet groups); never cluster deletion
+  mutate = json.dumps(by_action["elasticache:DeleteReplicationGroup"]["Resource"])
+  assert ":replicationgroup:" in mutate and '"-rg"' in mutate
+  assert "replicationgroup:*" not in mutate
+  # CreateReplicationGroup is also authorized against parameter groups
+  # (AccessDenied on parametergroup:* in testing)
+  assert ":parametergroup:*" in mutate
 
 
 def test_valkey_node_type_pin():
@@ -440,23 +458,6 @@ def test_valkey_node_type_pin_keeps_its_first_value(monkeypatch, request_type, p
     event["PhysicalResourceId"] = physical_id
   namespace["handler"](event, None)
   assert sent == [("SUCCESS", {"NodeType": expected}, f"node-type-pin|{expected}")]
-
-
-def test_valkey_upgrade_lambda_can_only_touch_this_group():
-  stack, _, _ = _valkey_stack()
-  statements = _resources(stack)["RedisValkeyUpgradePolicy"]["Properties"]["PolicyDocument"]["Statement"]
-  actions = set()
-  for st in statements:
-    acts = st["Action"] if isinstance(st["Action"], list) else [st["Action"]]
-    actions.update(acts)
-    if "elasticache:ModifyReplicationGroup" in acts and ":replicationgroup:" in json.dumps(st["Resource"]):
-      assert {"Ref": "RedisReplicationGroup"} in st["Resource"]["Fn::Join"][1]
-  assert actions == {
-    "elasticache:DescribeReplicationGroups",
-    "elasticache:DescribeCacheClusters",
-    "elasticache:ModifyReplicationGroup"
-  }
-  assert not any(a.startswith("elasticache:Delete") or a.startswith("elasticache:Create") for a in actions)
 
 
 def test_valkey_describe_policy_targets_the_replication_group():
