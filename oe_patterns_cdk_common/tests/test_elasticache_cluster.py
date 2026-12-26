@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import stat
@@ -14,7 +15,8 @@ from oe_patterns_cdk_common.asg import Asg
 from oe_patterns_cdk_common.vpc import Vpc
 from oe_patterns_cdk_common.elasticache_cluster import (
   ElasticacheMemcached,
-  ElasticacheRedis
+  ElasticacheRedis,
+  ElasticacheValkey
 )
 
 def test_elasticache_cluster():
@@ -312,3 +314,166 @@ def test_wait_for_endpoint_user_data_times_out_and_signals_failure(tmp_path, pre
   assert "last status: creating" in result.stdout + result.stderr
   assert signals == ["--exit-code 1 --stack test-stack --resource Asg --region us-east-1"]
   assert len(aws_calls) >= 2
+
+
+
+# --- ElasticacheValkey -----------------------------------------------------
+#
+# Existing ElasticacheRedis stacks must update to ElasticacheValkey in place:
+# every ElasticacheRedis resource keeps its logical ID and properties (so
+# CloudFormation leaves the cluster alone), and the Valkey parts are added
+# around it.
+
+def _valkey_stack(**kwargs):
+  stack = Stack()
+  vpc = Vpc(stack, "TestVpc")
+  valkey = ElasticacheValkey(stack, "Redis", vpc=vpc, **kwargs)
+  return stack, vpc, valkey
+
+
+def _resources(stack):
+  return assertions.Template.from_stack(stack).to_json()["Resources"]
+
+
+def test_valkey_keeps_every_redis_resource_unchanged():
+  params = {"maxmemory-policy": "noeviction"}
+  redis_stack = Stack()
+  ElasticacheRedis(redis_stack, "Redis", vpc=Vpc(redis_stack, "TestVpc"), custom_parameters=params)
+  valkey_stack, _, _ = _valkey_stack(custom_parameters=params)
+  redis_resources = _resources(redis_stack)
+  valkey_resources = _resources(valkey_stack)
+  for logical_id, resource in redis_resources.items():
+    assert valkey_resources[logical_id] == resource, logical_id
+  cluster = valkey_resources["RedisCluster"]["Properties"]
+  assert cluster["Engine"] == "redis"
+  assert cluster["EngineVersion"] == "7.0"
+  redis_params = assertions.Template.from_stack(redis_stack).to_json()["Parameters"]
+  valkey_params = assertions.Template.from_stack(valkey_stack).to_json()["Parameters"]
+  for name in ("RedisClusterCacheNodeType", "RedisClusterNumCacheNodes"):
+    assert valkey_params[name] == redis_params[name]
+
+
+def test_valkey_wraps_the_cluster_with_only_accepted_properties():
+  stack, _, _ = _valkey_stack()
+  group = _resources(stack)["RedisReplicationGroup"]
+  assert group["Type"] == "AWS::ElastiCache::ReplicationGroup"
+  # CreateReplicationGroup rejects Engine, EngineVersion,
+  # CacheParameterGroupName and TransitEncryptionEnabled with PrimaryClusterId,
+  # and a single node can't have automatic failover.
+  assert group["Properties"] == {
+    "AutomaticFailoverEnabled": False,
+    "PrimaryClusterId": {"Ref": "RedisCluster"},
+    "ReplicationGroupDescription": "Redis replication group"
+  }
+
+
+def test_valkey_parameter_group_family_and_parameters():
+  stack, _, _ = _valkey_stack(custom_parameters={"maxmemory-policy": "noeviction"})
+  props = _resources(stack)["RedisValkeyParameterGroup"]["Properties"]
+  assert props["CacheParameterGroupFamily"] == "valkey8"
+  assert props["Properties"] == {"maxmemory-policy": "noeviction"}
+  stack, _, _ = _valkey_stack(valkey_engine_version="7.2")
+  assert _resources(stack)["RedisValkeyParameterGroup"]["Properties"]["CacheParameterGroupFamily"] == "valkey7"
+
+
+@pytest.mark.parametrize("bad", ["7.0", "7.1", "8", "valkey8", "8.2.1", ""])
+def test_valkey_rejects_unsupported_versions(bad):
+  with pytest.raises(ValueError):
+    _valkey_stack(valkey_engine_version=bad)
+
+
+def test_valkey_upgrade_custom_resource():
+  stack, _, _ = _valkey_stack()
+  resources = _resources(stack)
+  upgrade = resources["RedisValkeyUpgrade"]
+  assert upgrade["Properties"]["ReplicationGroupId"] == {"Ref": "RedisReplicationGroup"}
+  assert upgrade["Properties"]["EngineVersion"] == "8.2"
+  assert upgrade["Properties"]["CacheParameterGroupName"] == {"Ref": "RedisValkeyParameterGroup"}
+  assert upgrade["Properties"]["ServiceToken"] == {"Fn::GetAtt": ["RedisValkeyUpgradeLambda", "Arn"]}
+  assert "RedisValkeyUpgradePolicy" in upgrade["DependsOn"]
+  fn = resources["RedisValkeyUpgradeLambda"]["Properties"]
+  assert fn["Timeout"] == 900
+  # CloudFormation caps inline (ZipFile) code at 4096 characters
+  assert len(fn["Code"]["ZipFile"]) < 4096
+
+
+def test_valkey_upgrade_lambda_can_only_touch_this_group():
+  stack, _, _ = _valkey_stack()
+  statements = _resources(stack)["RedisValkeyUpgradePolicy"]["Properties"]["PolicyDocument"]["Statement"]
+  actions = set()
+  for st in statements:
+    acts = st["Action"] if isinstance(st["Action"], list) else [st["Action"]]
+    actions.update(acts)
+    if "elasticache:ModifyReplicationGroup" in acts and ":replicationgroup:" in json.dumps(st["Resource"]):
+      assert {"Ref": "RedisReplicationGroup"} in st["Resource"]["Fn::Join"][1]
+  assert actions == {
+    "elasticache:DescribeReplicationGroups",
+    "elasticache:DescribeCacheClusters",
+    "elasticache:ModifyReplicationGroup"
+  }
+  assert not any(a.startswith("elasticache:Delete") or a.startswith("elasticache:Create") for a in actions)
+
+
+def test_valkey_describe_policy_targets_the_replication_group():
+  stack, vpc, valkey = _valkey_stack()
+  policy = valkey.describe_policy()
+  assert policy.policy_name == "AllowDescribeRedisReplicationGroup"
+  Asg(stack, "Asg", ami_id="test", additional_iam_role_policies=[policy],
+      user_data_contents="#!/bin/bash\n", vpc=vpc)
+  role = assertions.Template.from_stack(stack).find_resources("AWS::IAM::Role")["AsgInstanceRole"]
+  policies = {p["PolicyName"]: p for p in role["Properties"]["Policies"]}
+  statement = policies["AllowDescribeRedisReplicationGroup"]["PolicyDocument"]["Statement"][0]
+  assert statement["Action"] == "elasticache:DescribeReplicationGroups"
+  assert {"Ref": "RedisReplicationGroup"} in statement["Resource"]["Fn::Join"][1]
+
+
+def test_valkey_wait_snippet_only_subs_cloudformation_names():
+  _, _, valkey = _valkey_stack()
+  snippet = valkey.wait_for_endpoint_user_data()
+  assert set(re.findall(r"\$\{([^}]*)\}", snippet)) == {
+    "RedisReplicationGroup", "AWS::Region", "AWS::StackName"
+  }
+  assert r"IFS=$' \t\n' read -r REDIS_STATUS REDIS_ENGINE REDIS_HOST REDIS_PORT <<< " in snippet
+  assert "--cli-connect-timeout 10" in snippet
+
+
+@pytest.mark.parametrize("prelude", PRELUDES)
+def test_valkey_wait_waits_for_the_engine_upgrade(tmp_path, prelude):
+  _, _, valkey = _valkey_stack()
+  snippet = valkey.wait_for_endpoint_user_data(poll_interval_seconds=0)
+  result, aws_calls, signals = _run_snippet(tmp_path, "RedisReplicationGroup", snippet, [
+    "creating redis None None",
+    "available redis old.host 6379",
+    "ERROR",
+    "modifying redis old.host 6379",
+    "modifying valkey new.host 6379",
+    "available valkey rg.host 6379",
+  ], prelude=prelude)
+  print(result.stdout, result.stderr)
+
+  assert result.returncode == 0
+  lines = result.stdout.splitlines()
+  assert "REDIS_HOST=rg.host" in lines
+  assert "REDIS_PORT=6379" in lines
+  assert len(aws_calls) == 6
+  assert "elasticache describe-replication-groups" in aws_calls[0]
+  assert "--replication-group-id oe-cache-abc123" in aws_calls[0]
+  assert signals == []
+  assert sorted(l for l in lines if l.startswith("SHELLVAR ")) == [
+    "SHELLVAR REDIS_HOST",
+    "SHELLVAR REDIS_PORT",
+  ]
+
+
+def test_valkey_wait_times_out_while_still_redis(tmp_path):
+  _, _, valkey = _valkey_stack()
+  snippet = valkey.wait_for_endpoint_user_data(timeout_seconds=2, poll_interval_seconds=1)
+  result, _, signals = _run_snippet(tmp_path, "RedisReplicationGroup", snippet, [
+    "available redis old.host 6379",
+  ], prelude="set -euo pipefail")
+  print(result.stdout, result.stderr)
+
+  assert result.returncode == 1
+  assert "REDIS_HOST=" not in result.stdout
+  assert "engine: redis" in result.stdout
+  assert signals == ["--exit-code 1 --stack test-stack --resource Asg --region us-east-1"]
