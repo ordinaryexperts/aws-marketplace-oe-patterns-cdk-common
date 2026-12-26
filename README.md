@@ -85,19 +85,29 @@ asg = Asg(..., additional_iam_role_policies=[redis.describe_policy()],
           create_and_update_timeout_minutes=<boot minutes> + 30)
 ```
 
-It keeps the Redis OSS `<id>Cluster` exactly as it was, wraps it in the
-single-node `<id>ReplicationGroup`, and its `<id>ValkeyUpgrade` custom
-resource upgrades that group to Valkey (ElastiCache replicates the data to
-Valkey nodes and fails over; writes pause for a few seconds). The endpoint
-wait polls the replication group until it is available *and* runs Valkey
-(default timeout 30 minutes), and still exports `REDIS_HOST`/`REDIS_PORT`.
-Update pattern tests that look for `describe-cache-clusters` to look for
+It keeps the Redis OSS `<id>Cluster` as it was. Its `<id>ReplicationGroup`
+custom resource wraps the cluster in a single-node replication group and
+upgrades that to Valkey: ElastiCache replicates the data to Valkey nodes and
+fails over, and writes pause for a few seconds. The endpoint wait polls the
+replication group until it is available *and* runs Valkey (default timeout 30
+minutes), and still exports `REDIS_HOST`/`REDIS_PORT`. Update pattern tests
+that look for `describe-cache-clusters` to look for
 `describe-replication-groups`.
 
+The replication group is a custom resource, not a native
+`AWS::ElastiCache::ReplicationGroup`, because deleting a native one deletes
+its member clusters. A rolled-back update would then destroy the stack's
+original cluster. The custom resource never deletes the cluster outside a
+stack deletion:
+
+* A Redis OSS group is deleted with `RetainPrimaryCluster`.
+* A Valkey group is left in place when an update rolls back. ElastiCache
+  can't retain a Valkey primary, and the next update adopts the group.
+
 The wrapped cluster can't be modified any more, so its node type is pinned
-(`<id>ClusterNodeTypePin`) and node type parameter changes are applied to the
-replication group. Don't change the node type parameter during the update
-that adds `ElasticacheValkey`.
+(`<id>ClusterNodeTypePin`), and changes to the node type parameter are
+applied to the replication group. Don't change the node type parameter in
+the update that adds `ElasticacheValkey`.
 
 ## Common Processes
 
