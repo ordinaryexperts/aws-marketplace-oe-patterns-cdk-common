@@ -383,8 +383,10 @@ class ElasticacheValkey(ElasticacheRedis):
       served throughout and writes pause for a few seconds at failover. It is
       a custom resource because deleting a native ReplicationGroup also
       deletes its member clusters: a rolled-back update would destroy the
-      stack's original cluster. This one deletes the group with
-      RetainPrimaryCluster,
+      stack's original cluster. This one never deletes the cluster outside a
+      stack deletion: a Redis OSS group is deleted with RetainPrimaryCluster,
+      and a Valkey group (ElastiCache can't retain a Valkey primary) is left
+      in place when an update rolls back and adopted by the next update,
     * <id>ClusterNodeTypePin (see below).
 
     A new stack goes through the same steps (Redis OSS 7.0 cluster, wrap,
@@ -471,10 +473,8 @@ class ElasticacheValkey(ElasticacheRedis):
         # The replication group is a custom resource, not
         # AWS::ElastiCache::ReplicationGroup: deleting a native one also
         # deletes its member clusters, so a rolled-back update would destroy
-        # the stack's original cluster and its data (seen in testing). The
-        # custom resource deletes the group with RetainPrimaryCluster, wraps
-        # the cluster on create, and upgrades it to Valkey / applies node
-        # type changes on create and update.
+        # the stack's original cluster and its data (seen in testing). See
+        # lambda_valkey_upgrade.py for how Delete keeps the cluster.
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "lambda_valkey_upgrade.py")) as f:
             lambda_code = f.read()
         self.replication_group_lambda = aws_lambda.Function(
@@ -501,6 +501,11 @@ class ElasticacheValkey(ElasticacheRedis):
                         "elasticache:DescribeCacheClusters"
                     ],
                     resources=["*"]
+                ),
+                # Delete behaves differently for stack deletion and update rollback
+                aws_iam.PolicyStatement(
+                    actions=["cloudformation:DescribeStacks"],
+                    resources=[Aws.STACK_ID]
                 ),
                 aws_iam.PolicyStatement(
                     actions=[

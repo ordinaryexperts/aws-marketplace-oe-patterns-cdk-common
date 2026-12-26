@@ -381,7 +381,7 @@ def test_valkey_replication_group_is_a_custom_resource():
   assert "RedisReplicationGroupPolicy" in group["DependsOn"]
   fn = resources["RedisReplicationGroupLambda"]["Properties"]
   assert fn["Timeout"] == 900
-  assert "RetainPrimaryCluster=True" in fn["Code"]["ZipFile"]
+  assert "RetainPrimaryCluster=retain" in fn["Code"]["ZipFile"]
 
 
 def test_valkey_parameter_group_family_and_parameters():
@@ -406,7 +406,9 @@ def test_valkey_replication_group_lambda_permissions():
   for st in statements:
     for a in (st["Action"] if isinstance(st["Action"], list) else [st["Action"]]):
       by_action[a] = st
+  assert by_action["cloudformation:DescribeStacks"]["Resource"] == {"Ref": "AWS::StackId"}
   assert set(by_action) == {
+    "cloudformation:DescribeStacks",
     "elasticache:DescribeReplicationGroups",
     "elasticache:DescribeCacheClusters",
     "elasticache:CreateReplicationGroup",

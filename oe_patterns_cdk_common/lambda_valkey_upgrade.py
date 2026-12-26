@@ -13,10 +13,18 @@ import cfnresponse
 # Update: converge: upgrade the group to Valkey in place, then apply node type
 #   changes. The engine upgrade can outlast the Lambda; the endpoint wait in
 #   user data covers the rest.
-# Delete (stack deletion, or the rollback of the update that created it):
-#   delete the group but keep its primary cluster, which is the stack's
-#   original cluster. A rollback then leaves the stack's cluster in place
-#   with its data, and stack deletion removes it through its own resource.
+# Delete: the group's only node is the stack's original cluster, so this
+#   must never lose it outside a stack deletion.
+#   * Redis OSS group (the update rolled back before the Valkey upgrade):
+#     delete the group with RetainPrimaryCluster; the cluster is standalone
+#     again.
+#   * Valkey group while the stack is being deleted (or a failed create
+#     rolls back): delete the group with its node; the cluster resource then
+#     finds nothing to delete.
+#   * Valkey group otherwise (an update rolled back after the upgrade):
+#     ElastiCache can't retain a Valkey primary, so leave the group alone.
+#     The data and endpoints stay, the old template's app works with
+#     Valkey, and the next Create adopts the group.
 
 # Leave a margin under the Lambda timeout (900 s) to send the response.
 WAIT_SECONDS = 780
@@ -116,21 +124,33 @@ def converge(client, replication_group_id, props, deadline):
     return {"Engine": engine, "EngineVersion": version, "Status": group["Status"]}
 
 
-def delete(client, replication_group_id, deadline):
+def delete(client, replication_group_id, stack_status, deadline):
     group = wait_available(client, replication_group_id, deadline)
     if group is None:
         print(f"replication group {replication_group_id} is already gone")
         return
-    print(f"deleting replication group {replication_group_id}, keeping its primary cluster")
+    engine = member_state(client, group)[0]
+    stack_deleting = stack_status in ("DELETE_IN_PROGRESS", "ROLLBACK_IN_PROGRESS")
+    if engine == "valkey" and not stack_deleting:
+        print(f"keeping Valkey replication group {replication_group_id} (stack {stack_status}): its node is the stack's cluster")
+        return
+    retain = engine != "valkey"
+    print(f"deleting replication group {replication_group_id} ({engine}, stack {stack_status}), retain primary cluster: {retain}")
+    if group["Status"] != "available":
+        raise RuntimeError(f"replication group {replication_group_id} is still {group['Status']}")
     client.delete_replication_group(
         ReplicationGroupId=replication_group_id,
-        RetainPrimaryCluster=True
+        RetainPrimaryCluster=retain
     )
     # the cluster can only be deleted (stack deletion) once it has left the group
     while describe(client, replication_group_id) is not None:
         if time.time() >= deadline:
             raise RuntimeError(f"replication group {replication_group_id} is still being deleted")
         time.sleep(POLL_SECONDS)
+
+
+def stack_status(stack_id):
+    return boto3.client("cloudformation").describe_stacks(StackName=stack_id)["Stacks"][0]["StackStatus"]
 
 
 def handler(event, context):
@@ -143,7 +163,7 @@ def handler(event, context):
             # after a Create that failed before the group existed, the physical
             # id is a log stream name, not a replication group id
             if physical_id and re.fullmatch(r"[a-z][a-z0-9-]{0,39}", physical_id):
-                delete(client, physical_id, deadline)
+                delete(client, physical_id, stack_status(event["StackId"]), deadline)
             cfnresponse.send(event, context, cfnresponse.SUCCESS, {}, physical_id)
             return
         if event["RequestType"] == "Create":

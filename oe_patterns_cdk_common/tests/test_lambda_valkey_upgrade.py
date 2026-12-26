@@ -50,7 +50,7 @@ class FakeElastiCache:
     self.calls.append(("delete", kwargs))
 
 
-def _load(monkeypatch, client):
+def _load(monkeypatch, client, stack_status="UPDATE_COMPLETE"):
   sent = []
   cfnresponse = types.ModuleType("cfnresponse")
   cfnresponse.SUCCESS = "SUCCESS"
@@ -59,7 +59,8 @@ def _load(monkeypatch, client):
     sent.append({"status": status, "data": data, "physical_id": physical_id, "reason": reason})
   cfnresponse.send = send
   boto3 = types.ModuleType("boto3")
-  boto3.client = lambda name: client
+  cfn = types.SimpleNamespace(describe_stacks=lambda StackName: {"Stacks": [{"StackStatus": stack_status}]})
+  boto3.client = lambda name: cfn if name == "cloudformation" else client
   monkeypatch.setitem(sys.modules, "cfnresponse", cfnresponse)
   monkeypatch.setitem(sys.modules, "boto3", boto3)
   spec = importlib.util.spec_from_file_location("lambda_valkey_upgrade_under_test", LAMBDA)
@@ -79,7 +80,7 @@ def _event(request_type="Create", physical_id="oe-re-1-rg", **overrides):
     "CacheNodeType": "cache.t3.micro"
   }
   props.update(overrides)
-  event = {"RequestType": request_type, "ResourceProperties": props}
+  event = {"RequestType": request_type, "ResourceProperties": props, "StackId": "arn:stack/test"}
   if request_type != "Create":
     event["PhysicalResourceId"] = physical_id
   return event
@@ -174,18 +175,46 @@ def test_refuses_a_node_type_change_while_the_engine_upgrade_runs(monkeypatch):
   assert "separate stack update" in sent[0]["reason"]
 
 
-def test_delete_keeps_the_primary_cluster(monkeypatch):
-  # rollback of the update that created the group, or stack deletion: the
-  # cluster is the stack's original one and must survive the group
+@pytest.mark.parametrize("stack_status", [
+  "UPDATE_ROLLBACK_COMPLETE_CLEANUP_IN_PROGRESS", "DELETE_IN_PROGRESS", "ROLLBACK_IN_PROGRESS"])
+def test_delete_of_a_redis_group_keeps_the_primary_cluster(monkeypatch, stack_status):
+  # the update rolled back before the Valkey upgrade (or the stack is being
+  # deleted): the cluster is the stack's original one
+  client = FakeElastiCache([
+    ("available", "redis", "7.0.7", "redis-pg"),
+    ("deleting", "redis", "7.0.7", "redis-pg"),
+    (None, None, None, None),
+  ])
+  module, sent = _load(monkeypatch, client, stack_status)
+  module.handler(_event("Delete"), None)
+  assert client.calls == [("delete", {"ReplicationGroupId": "oe-re-1-rg", "RetainPrimaryCluster": True})]
+  assert sent == [{"status": "SUCCESS", "data": {}, "physical_id": "oe-re-1-rg", "reason": None}]
+
+
+@pytest.mark.parametrize("stack_status", [
+  "UPDATE_ROLLBACK_COMPLETE_CLEANUP_IN_PROGRESS", "UPDATE_COMPLETE_CLEANUP_IN_PROGRESS", "UPDATE_ROLLBACK_IN_PROGRESS"])
+def test_delete_leaves_a_valkey_group_when_the_stack_stays(monkeypatch, stack_status):
+  # ElastiCache can't retain a Valkey primary ("Cannot retain primary cache
+  # clusters when engine is Valkey"), and deleting the group would delete the
+  # stack's cluster and its data
+  client = FakeElastiCache([("available", "valkey", "8.2.0", "valkey-pg")])
+  module, sent = _load(monkeypatch, client, stack_status)
+  module.handler(_event("Delete"), None)
+  assert client.calls == []
+  assert sent[0]["status"] == "SUCCESS"
+
+
+@pytest.mark.parametrize("stack_status", ["DELETE_IN_PROGRESS", "ROLLBACK_IN_PROGRESS"])
+def test_delete_removes_a_valkey_group_with_the_stack(monkeypatch, stack_status):
   client = FakeElastiCache([
     ("available", "valkey", "8.2.0", "valkey-pg"),
     ("deleting", "valkey", "8.2.0", "valkey-pg"),
     (None, None, None, None),
   ])
-  module, sent = _load(monkeypatch, client)
+  module, sent = _load(monkeypatch, client, stack_status)
   module.handler(_event("Delete"), None)
-  assert client.calls == [("delete", {"ReplicationGroupId": "oe-re-1-rg", "RetainPrimaryCluster": True})]
-  assert sent == [{"status": "SUCCESS", "data": {}, "physical_id": "oe-re-1-rg", "reason": None}]
+  assert client.calls == [("delete", {"ReplicationGroupId": "oe-re-1-rg", "RetainPrimaryCluster": False})]
+  assert sent[0]["status"] == "SUCCESS"
 
 
 def test_delete_of_a_group_that_is_already_gone(monkeypatch):
@@ -210,7 +239,7 @@ def test_delete_fails_rather_than_leave_the_cluster_in_a_group(monkeypatch):
     ("available", "valkey", "8.2.0", "valkey-pg"),
     ("deleting", "valkey", "8.2.0", "valkey-pg"),
   ])
-  module, sent = _load(monkeypatch, client)
+  module, sent = _load(monkeypatch, client, "DELETE_IN_PROGRESS")
   module.WAIT_SECONDS = 0
   module.handler(_event("Delete"), None)
   assert sent[0]["status"] == "FAILED"
