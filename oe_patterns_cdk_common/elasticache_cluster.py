@@ -342,6 +342,24 @@ class ElasticacheRedis(ElasticacheCluster):
             **props)
 
 
+
+# Returns the NodeType it was created with, on every later update too (kept in
+# the physical id). ElasticacheValkey's wrapped cluster takes its node type
+# from here so that changing the node type parameter never modifies it.
+NODE_TYPE_PIN_CODE = '''import cfnresponse
+
+def handler(event, context):
+    try:
+        if event["RequestType"] == "Create":
+            value = event["ResourceProperties"]["NodeType"]
+        else:
+            value = event["PhysicalResourceId"].split("|", 1)[1]
+        cfnresponse.send(event, context, cfnresponse.SUCCESS, {"NodeType": value}, "node-type-pin|" + value)
+    except Exception as e:
+        cfnresponse.send(event, context, cfnresponse.FAILED, {}, event.get("PhysicalResourceId"), reason=str(e))
+'''
+
+
 class ElasticacheValkey(ElasticacheRedis):
     """Valkey cache that existing ElasticacheRedis stacks can update to in
     place, keeping their data and endpoints.
@@ -370,9 +388,15 @@ class ElasticacheValkey(ElasticacheRedis):
     ...) with the same id to migrate a pattern.
 
     After the upgrade the CacheCluster resource still says redis/7.0 in the
-    template; CloudFormation only acts on it when one of its properties
-    changes, and this construct never changes them. The node type parameter
-    stays wired to the cluster as before. Use describe_policy() and
+    template. CloudFormation only acts on it when one of its properties
+    changes, and it must not change: ElastiCache rejects modifying a cluster
+    that belongs to a replication group, and the rollback fails the same way.
+    So its node type comes from <id>ClusterNodeTypePin, which keeps the value
+    it was created with, and changes to the node type parameter are applied to
+    the replication group by <id>ValkeyUpgrade. Don't change the node type in
+    the stack update that introduces this construct: the cluster is resized
+    before it is wrapped, and if that update later rolls back, CloudFormation
+    can't resize the now-wrapped cluster back. Use describe_policy() and
     wait_for_endpoint_user_data() (both target the replication group here,
     and the wait also waits for the engine to be Valkey) as with
     ElasticacheRedis."""
@@ -396,6 +420,34 @@ class ElasticacheValkey(ElasticacheRedis):
             custom_parameters=custom_parameters,
             default_instance_type=default_instance_type,
             **props)
+
+        # The wrapped cluster can't be modified any more ("Cannot modify a
+        # cache cluster when it's part of a replication group"; the rollback
+        # fails the same way, leaving UPDATE_ROLLBACK_FAILED). So its
+        # CacheNodeType comes from a pin that captures the parameter once and
+        # keeps returning that value; node type changes go to the replication
+        # group through <id>ValkeyUpgrade. Switching from the Ref to the pin
+        # resolves to the same value, so CloudFormation leaves the cluster be.
+        self.node_type_pin_lambda = aws_lambda.Function(
+            self,
+            "NodeTypePinLambda",
+            runtime=aws_lambda.Runtime.PYTHON_3_13,
+            timeout=Duration.seconds(30),
+            handler="index.handler",
+            code=aws_lambda.Code.from_inline(NODE_TYPE_PIN_CODE)
+        )
+        self.node_type_pin_lambda.node.default_child.override_logical_id(f"{id}NodeTypePinLambda")
+        self.node_type_pin_lambda.role.node.default_child.override_logical_id(f"{id}NodeTypePinLambdaRole")
+        self.node_type_pin = CustomResource(
+            self,
+            "ClusterNodeTypePin",
+            service_token=self.node_type_pin_lambda.function_arn,
+            properties={
+                "NodeType": self.elasticache_cluster_cache_node_type_param.value_as_string
+            }
+        )
+        self.node_type_pin.node.default_child.override_logical_id(f"{id}ClusterNodeTypePin")
+        self.elasticache_cluster.cache_node_type = self.node_type_pin.get_att_string("NodeType")
 
         if not re.fullmatch(r"(7\.2|8\.[0-9]+|9\.[0-9]+)", valkey_engine_version):
             raise ValueError(f"valkey_engine_version must be a Valkey major.minor ElastiCache offers (7.2, 8.x, 9.x), got {valkey_engine_version!r}")
@@ -471,7 +523,8 @@ class ElasticacheValkey(ElasticacheRedis):
             properties={
                 "ReplicationGroupId": self.replication_group.ref,
                 "EngineVersion": self.valkey_engine_version,
-                "CacheParameterGroupName": self.valkey_parameter_group.ref
+                "CacheParameterGroupName": self.valkey_parameter_group.ref,
+                "CacheNodeType": self.elasticache_cluster_cache_node_type_param.value_as_string
             }
         )
         self.valkey_upgrade.node.default_child.override_logical_id(f"{id}ValkeyUpgrade")

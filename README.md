@@ -94,8 +94,10 @@ wait polls the replication group until it is available *and* runs Valkey
 Update pattern tests that look for `describe-cache-clusters` to look for
 `describe-replication-groups`.
 
-Don't change the node type parameter during the update that adds
-`ElasticacheValkey`.
+The wrapped cluster can't be modified any more, so its node type is pinned
+(`<id>ClusterNodeTypePin`) and node type parameter changes are applied to the
+replication group. Don't change the node type parameter during the update
+that adds `ElasticacheValkey`.
 
 ## Common Processes
 

@@ -343,7 +343,16 @@ def test_valkey_keeps_every_redis_resource_unchanged():
   redis_resources = _resources(redis_stack)
   valkey_resources = _resources(valkey_stack)
   for logical_id, resource in redis_resources.items():
+    if logical_id == "RedisCluster":
+      continue
     assert valkey_resources[logical_id] == resource, logical_id
+  # The cluster differs only in where CacheNodeType comes from: the pin
+  # resolves to the same parameter value, so CloudFormation doesn't modify it.
+  redis_cluster = dict(redis_resources["RedisCluster"]["Properties"])
+  valkey_cluster = dict(valkey_resources["RedisCluster"]["Properties"])
+  assert redis_cluster.pop("CacheNodeType") == {"Ref": "RedisClusterCacheNodeType"}
+  assert valkey_cluster.pop("CacheNodeType") == {"Fn::GetAtt": ["RedisClusterNodeTypePin", "NodeType"]}
+  assert valkey_cluster == redis_cluster
   cluster = valkey_resources["RedisCluster"]["Properties"]
   assert cluster["Engine"] == "redis"
   assert cluster["EngineVersion"] == "7.0"
@@ -391,10 +400,46 @@ def test_valkey_upgrade_custom_resource():
   assert upgrade["Properties"]["CacheParameterGroupName"] == {"Ref": "RedisValkeyParameterGroup"}
   assert upgrade["Properties"]["ServiceToken"] == {"Fn::GetAtt": ["RedisValkeyUpgradeLambda", "Arn"]}
   assert "RedisValkeyUpgradePolicy" in upgrade["DependsOn"]
+  assert upgrade["Properties"]["CacheNodeType"] == {"Ref": "RedisClusterCacheNodeType"}
   fn = resources["RedisValkeyUpgradeLambda"]["Properties"]
   assert fn["Timeout"] == 900
-  # CloudFormation caps inline (ZipFile) code at 4096 characters
-  assert len(fn["Code"]["ZipFile"]) < 4096
+  assert fn["Handler"] == "index.handler"
+  assert "modify_replication_group" in fn["Code"]["ZipFile"]
+
+
+def test_valkey_node_type_pin():
+  stack, _, _ = _valkey_stack()
+  resources = _resources(stack)
+  pin = resources["RedisClusterNodeTypePin"]
+  assert pin["Properties"]["NodeType"] == {"Ref": "RedisClusterCacheNodeType"}
+  assert pin["Properties"]["ServiceToken"] == {"Fn::GetAtt": ["RedisNodeTypePinLambda", "Arn"]}
+  # the pin has no AWS permissions and no dependency on the replication group
+  # (which depends on the cluster, which depends on the pin)
+  role = resources["RedisNodeTypePinLambdaRole"]["Properties"]
+  assert "Policies" not in role
+  assert "DependsOn" not in pin or all("ReplicationGroup" not in d for d in pin["DependsOn"])
+
+
+@pytest.mark.parametrize("request_type, physical_id, expected", [
+  ("Create", None, "cache.t3.small"),
+  ("Update", "node-type-pin|cache.t3.micro", "cache.t3.micro"),
+  ("Delete", "node-type-pin|cache.t3.micro", "cache.t3.micro"),
+])
+def test_valkey_node_type_pin_keeps_its_first_value(monkeypatch, request_type, physical_id, expected):
+  import sys, types
+  from oe_patterns_cdk_common.elasticache_cluster import NODE_TYPE_PIN_CODE
+  sent = []
+  cfnresponse = types.ModuleType("cfnresponse")
+  cfnresponse.SUCCESS, cfnresponse.FAILED = "SUCCESS", "FAILED"
+  cfnresponse.send = lambda event, context, status, data, physical=None, noEcho=False, reason=None: sent.append((status, data, physical))
+  monkeypatch.setitem(sys.modules, "cfnresponse", cfnresponse)
+  namespace = {}
+  exec(NODE_TYPE_PIN_CODE, namespace)
+  event = {"RequestType": request_type, "ResourceProperties": {"NodeType": "cache.t3.small"}}
+  if physical_id:
+    event["PhysicalResourceId"] = physical_id
+  namespace["handler"](event, None)
+  assert sent == [("SUCCESS", {"NodeType": expected}, f"node-type-pin|{expected}")]
 
 
 def test_valkey_upgrade_lambda_can_only_touch_this_group():

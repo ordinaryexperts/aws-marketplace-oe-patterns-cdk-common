@@ -4,8 +4,11 @@ import traceback
 import boto3
 import cfnresponse
 
-# ElasticacheValkey's in-place Redis OSS -> Valkey upgrade. See elasticache_cluster.py.
-# Never deletes or replaces anything; Delete is a no-op.
+# ElasticacheValkey's custom resource: upgrades the replication group wrapped
+# around the original Redis OSS cluster to Valkey in place, and applies node
+# type changes to the group (the wrapped cluster can't be modified directly).
+# See elasticache_cluster.py. Never deletes or replaces anything; Delete is a
+# no-op.
 
 # Leave a margin under the Lambda timeout (900 s) to send the response.
 WAIT_SECONDS = 780
@@ -53,6 +56,7 @@ def handler(event, context):
         replication_group_id = props["ReplicationGroupId"]
         want_version = props["EngineVersion"]
         want_parameter_group = props["CacheParameterGroupName"]
+        want_node_type = props["CacheNodeType"]
         client = boto3.client("elasticache")
         deadline = time.time() + WAIT_SECONDS
 
@@ -76,6 +80,18 @@ def handler(event, context):
             group = wait_available(client, replication_group_id, deadline)
             engine, version, parameter_group = engine_version_of(client, group)
             print(f"replication group {replication_group_id} now: {engine} {version}, status {group['Status']}")
+
+        if group["CacheNodeType"] != want_node_type:
+            if group["Status"] != "available":
+                raise RuntimeError(f"replication group {replication_group_id} is still {group['Status']} after the Valkey upgrade; change the node type in a separate stack update")
+            print(f"modifying {replication_group_id} node type {group['CacheNodeType']} -> {want_node_type}")
+            client.modify_replication_group(
+                ReplicationGroupId=replication_group_id,
+                CacheNodeType=want_node_type,
+                ApplyImmediately=True
+            )
+            time.sleep(POLL_SECONDS)
+            group = wait_available(client, replication_group_id, deadline)
 
         cfnresponse.send(event, context, cfnresponse.SUCCESS, {
             "Engine": engine,

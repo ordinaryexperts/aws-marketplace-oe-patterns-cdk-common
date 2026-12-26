@@ -18,10 +18,12 @@ class FakeElastiCache:
   def _state(self):
     return self.states[min(self.i, len(self.states) - 1)]
 
+  node_type = "cache.t3.micro"
+
   def describe_replication_groups(self, ReplicationGroupId):
     status = self._state()[0]
     self.i += 1
-    return {"ReplicationGroups": [{"Status": status, "MemberClusters": ["oe-re-1"]}]}
+    return {"ReplicationGroups": [{"Status": status, "MemberClusters": ["oe-re-1"], "CacheNodeType": self.node_type}]}
 
   def describe_cache_clusters(self, CacheClusterId):
     _, engine, version, pg = self.states[min(max(self.i - 1, 0), len(self.states) - 1)]
@@ -58,7 +60,8 @@ def _event(request_type="Create"):
     "ResourceProperties": {
       "ReplicationGroupId": "rg-1",
       "EngineVersion": "8.2",
-      "CacheParameterGroupName": "valkey-pg"
+      "CacheParameterGroupName": "valkey-pg",
+      "CacheNodeType": "cache.t3.micro"
     }
   }
 
@@ -124,3 +127,34 @@ def test_fails_without_modifying_a_group_that_never_becomes_available(monkeypatc
   assert sent[0]["status"] == "FAILED"
   assert sent[0]["physical_id"] == "rg-1"
   assert "modifying" in sent[0]["reason"]
+
+
+def test_applies_node_type_changes_to_the_group(monkeypatch):
+  client = FakeElastiCache([("available", "valkey", "8.2.0", "valkey-pg")])
+  client.node_type = "cache.t3.micro"
+  module, sent = _load(monkeypatch, client)
+  event = _event("Update")
+  event["ResourceProperties"]["CacheNodeType"] = "cache.t3.small"
+  module.handler(event, None)
+  assert client.modify_calls == [{
+    "ReplicationGroupId": "rg-1",
+    "CacheNodeType": "cache.t3.small",
+    "ApplyImmediately": True
+  }]
+  assert sent[0]["status"] == "SUCCESS"
+
+
+def test_refuses_a_node_type_change_while_the_engine_upgrade_runs(monkeypatch):
+  client = FakeElastiCache([
+    ("available", "redis", "7.0.7", "redis-pg"),
+    ("modifying", "redis", "7.0.7", "redis-pg"),
+  ])
+  module, sent = _load(monkeypatch, client)
+  module.WAIT_SECONDS = 0
+  event = _event()
+  event["ResourceProperties"]["CacheNodeType"] = "cache.t3.small"
+  module.handler(event, None)
+  assert len(client.modify_calls) == 1
+  assert client.modify_calls[0]["Engine"] == "valkey"
+  assert sent[0]["status"] == "FAILED"
+  assert "separate stack update" in sent[0]["reason"]
