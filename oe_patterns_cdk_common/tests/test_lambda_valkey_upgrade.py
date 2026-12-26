@@ -12,6 +12,10 @@ class NotFound(Exception):
   pass
 
 
+class ClusterNotFound(Exception):
+  pass
+
+
 class FakeElastiCache:
   """Replays replication group states (status, engine, version, parameter_group),
   one per DescribeReplicationGroups call; status None means the group doesn't exist."""
@@ -21,7 +25,8 @@ class FakeElastiCache:
     self.calls = []
     self.node_type = "cache.t3.micro"
     self.cluster_group = cluster_group
-    self.exceptions = types.SimpleNamespace(ReplicationGroupNotFoundFault=NotFound)
+    self.exceptions = types.SimpleNamespace(ReplicationGroupNotFoundFault=NotFound, CacheClusterNotFoundFault=ClusterNotFound)
+    self.cluster_gone_after = None  # describe_cache_clusters calls after the group is gone
 
   def _current(self):
     return self.states[min(max(self.i - 1, 0), len(self.states) - 1)]
@@ -34,6 +39,11 @@ class FakeElastiCache:
     return {"ReplicationGroups": [{"Status": state[0], "MemberClusters": ["oe-re-1"], "CacheNodeType": self.node_type}]}
 
   def describe_cache_clusters(self, CacheClusterId):
+    if self._current()[0] is None:
+      self.cluster_lookups_after_group = getattr(self, "cluster_lookups_after_group", 0) + 1
+      if self.cluster_gone_after is None or self.cluster_lookups_after_group > self.cluster_gone_after:
+        raise ClusterNotFound()
+      return {"CacheClusters": [{}]}
     _, engine, version, pg = self._current()
     cluster = {"Engine": engine, "EngineVersion": version, "CacheParameterGroup": {"CacheParameterGroupName": pg}}
     if self.cluster_group:
@@ -206,14 +216,18 @@ def test_delete_leaves_a_valkey_group_when_the_stack_stays(monkeypatch, stack_st
 
 @pytest.mark.parametrize("stack_status", ["DELETE_IN_PROGRESS", "ROLLBACK_IN_PROGRESS"])
 def test_delete_removes_a_valkey_group_with_the_stack(monkeypatch, stack_status):
+  # and waits for the node to be gone too: until then CloudFormation can't
+  # delete the parameter group it uses (seen in testing)
   client = FakeElastiCache([
     ("available", "valkey", "8.2.0", "valkey-pg"),
     ("deleting", "valkey", "8.2.0", "valkey-pg"),
     (None, None, None, None),
   ])
+  client.cluster_gone_after = 2
   module, sent = _load(monkeypatch, client, stack_status)
   module.handler(_event("Delete"), None)
   assert client.calls == [("delete", {"ReplicationGroupId": "oe-re-1-rg", "RetainPrimaryCluster": False})]
+  assert client.cluster_lookups_after_group == 3
   assert sent[0]["status"] == "SUCCESS"
 
 

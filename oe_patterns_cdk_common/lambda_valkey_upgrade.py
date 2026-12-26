@@ -142,11 +142,21 @@ def delete(client, replication_group_id, stack_status, deadline):
         ReplicationGroupId=replication_group_id,
         RetainPrimaryCluster=retain
     )
-    # the cluster can only be deleted (stack deletion) once it has left the group
-    while describe(client, replication_group_id) is not None:
+    # the cluster can only be deleted (stack deletion) once it has left the
+    # group, and the parameter groups only once no node uses them
+    members = group["MemberClusters"]
+    while describe(client, replication_group_id) is not None or (not retain and any(cluster_exists(client, m) for m in members)):
         if time.time() >= deadline:
             raise RuntimeError(f"replication group {replication_group_id} is still being deleted")
         time.sleep(POLL_SECONDS)
+
+
+def cluster_exists(client, cluster_id):
+    try:
+        client.describe_cache_clusters(CacheClusterId=cluster_id)
+        return True
+    except client.exceptions.CacheClusterNotFoundFault:
+        return False
 
 
 def stack_status(stack_id):
