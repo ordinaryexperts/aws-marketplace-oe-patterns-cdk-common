@@ -53,15 +53,21 @@ log "Device detected: $DEVICE"
 
 if ! blkid "$DEVICE"; then
   log "No filesystem detected, formatting as XFS"
-  mkfs -t xfs $DEVICE
+  mkfs -t xfs $DEVICE || error_exit
 else
   log "Filesystem already exists on $DEVICE"
 fi
 
+# The app keeps its state under /data: if the volume isn't mounted there it
+# would write to the root volume, which is lost when the instance is replaced.
 log "Mounting $DEVICE to /data"
 mkdir -p /data
-mount $DEVICE /data
+if ! mount $DEVICE /data || ! mountpoint -q /data; then
+  log "Mounting $DEVICE on /data failed"
+  error_exit
+fi
 echo "$DEVICE /data xfs defaults,nofail 0 2" >> /etc/fstab
-xfs_growfs -d /data
+# grow the filesystem if the volume was resized; non-fatal: the data is there
+xfs_growfs -d /data || log "WARNING: xfs_growfs -d /data failed; the filesystem keeps its previous size"
 
 log "EBS Volume setup completed successfully!"
