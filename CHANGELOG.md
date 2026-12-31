@@ -1,4 +1,13 @@
-# Unreleased
+# 4.12.0
+
+* Fix `Ses` leaving the `<stack>/instance/credentials` secret behind when the stack is deleted. The `<id>GenerateSMTPPasswordCustomResource` Lambda creates that secret with the Secrets Manager API (it isn't an `AWS::SecretsManager::Secret`) and its Delete did nothing, so every deleted stack that used `Ses` left one. Its Delete now schedules the secret for deletion with a 7-day recovery window, but only when the stack itself is going away (`DELETE_IN_PROGRESS`, or `ROLLBACK_IN_PROGRESS` after a failed create), read with `cloudformation:DescribeStacks` on its own stack. Deletes sent during updates and update rollbacks keep the secret.
+  * It stays a custom resource on purpose: existing stacks already have a secret under that name, so a CloudFormation-managed secret of the same name would fail their update. The fix needs no new resource and doesn't touch the secret on update. The updated Lambda code is what runs when an existing stack is later deleted.
+  * The recovery window is there because instances store values they generate in this secret (app keys such as Mastodon's `secret_key_base`/`otp_secret` or Zulip's `secret_key`), which a restore from the database's final snapshot needs. CloudFormation-managed secrets, by contrast, are force-deleted.
+  * If a stack is re-created under the same name within the window, the Lambda restores the secret and updates the SES values in it, keeping the instance-generated keys, as it already did for a secret that was left behind.
+  * New physical ids are the secret name; updates keep the existing id (a log stream name on older stacks), so CloudFormation never sees a replacement.
+  * The adopt path now picks the exact secret name from `ListSecrets` (its name filter matches prefixes).
+  * The custom resource now depends on `<id>InstanceUserCreateSecretPolicy`, so the Lambda keeps its permissions until its Delete has run.
+  * Patterns using `Ses` need this cdk-common version. Their CHANGELOGs should say that deleting the stack now schedules `<stack>/instance/credentials` for deletion (recoverable for 7 days with `aws secretsmanager restore-secret`).
 
 # 4.11.0
 
