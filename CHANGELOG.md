@@ -1,4 +1,4 @@
-# Unreleased
+# 4.12.0
 
 * Fix `Ses` leaving the `<stack>/instance/credentials` secret behind when the stack is deleted. The `<id>GenerateSMTPPasswordCustomResource` Lambda creates that secret with the Secrets Manager API (it isn't an `AWS::SecretsManager::Secret`) and its Delete did nothing, so every deleted stack that used `Ses` left one. Its Delete now schedules the secret for deletion with a 7-day recovery window, but only when the stack itself is going away (`DELETE_IN_PROGRESS`, or `ROLLBACK_IN_PROGRESS` after a failed create), read with `cloudformation:DescribeStacks` on its own stack. Deletes sent during updates and update rollbacks keep the secret.
   * It stays a custom resource on purpose: existing stacks already have a secret under that name, so a CloudFormation-managed secret of the same name would fail their update. The fix needs no new resource and doesn't touch the secret on update. The updated Lambda code is what runs when an existing stack is later deleted.
