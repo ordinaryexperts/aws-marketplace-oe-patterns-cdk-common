@@ -180,12 +180,19 @@ class Ses(Construct):
                 ),
                 aws_iam.PolicyStatement(
                     actions=[
+                        "secretsmanager:DeleteSecret",
                         "secretsmanager:GetSecretValue",
+                        "secretsmanager:RestoreSecret",
                         "secretsmanager:UpdateSecret"
                     ],
                     resources=[
                         f"arn:{Aws.PARTITION}:secretsmanager:{Aws.REGION}:{Aws.ACCOUNT_ID}:secret:{Aws.STACK_NAME}/instance/credentials-*"
                     ]
+                ),
+                # the Lambda deletes the secret only when the stack itself is being deleted
+                aws_iam.PolicyStatement(
+                    actions=["cloudformation:DescribeStacks"],
+                    resources=[Aws.STACK_ID]
                 )
             ]
         )
@@ -203,6 +210,8 @@ class Ses(Construct):
             }
         )
         self.generate_smtp_password_custom_resource.node.default_child.override_logical_id(f"{id}GenerateSMTPPasswordCustomResource")
+        # keep the Lambda's permissions until its Delete (which removes the secret) has run
+        self.generate_smtp_password_custom_resource.node.add_dependency(self.generate_smtp_password_lambda_secret_policy)
 
     def secret_arn(self):
         return Token.as_string(
